@@ -169,6 +169,14 @@ export interface SandboxShimOptions {
   charData?: SandboxCharData;
   /** Active display regex scripts backing `formatAsTavernRegexedString()` inside the sandbox */
   regexScripts?: SandboxRegexScript[];
+  /** Preset names & active preset in TavernHelper Preset format for getPreset/replacePreset/updatePresetWith */
+  presetNames?: string[];
+  activePresetName?: string | null;
+  activePresetData?: Record<string, unknown> | null;
+  /** TavernRegex lists for getTavernRegexes / replaceTavernRegexes */
+  globalRegexes?: Record<string, unknown>[];
+  presetRegexes?: Record<string, unknown>[];
+  charRegexes?: Record<string, unknown>[];
   /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
   liteProseMode?: boolean;
   helperRuntime?: boolean;
@@ -2350,6 +2358,398 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function generate(params){ return runScriptGeneration(params, false); }
   function generateRaw(params){ return runScriptGeneration(params, true); }
 
+  // ---- TavernHelper Preset & Regex APIs (JS-Slash-Runner v4 compatible) ----
+  const PRESET_SYS_IDS = new Set(['main', 'nsfw', 'jailbreak', 'enhanceDefinitions']);
+  const PRESET_PH_IDS = new Set([
+    'worldInfoBefore', 'personaDescription', 'charDescription', 'charPersonality',
+    'scenario', 'worldInfoAfter', 'dialogueExamples', 'chatHistory',
+  ]);
+  function isPresetSystemPrompt(prompt){ return Boolean(prompt && PRESET_SYS_IDS.has(prompt.id)); }
+  function isPresetPlaceholderPrompt(prompt){ return Boolean(prompt && PRESET_PH_IDS.has(prompt.id)); }
+  function isPresetNormalPrompt(prompt){ return Boolean(prompt) && !isPresetSystemPrompt(prompt) && !isPresetPlaceholderPrompt(prompt); }
+
+  let PRESET_NAMES = ${safeJsonForInlineScript(opts.presetNames ?? [])};
+  let ACTIVE_PRESET_NAME = ${safeJsonForInlineScript(opts.activePresetName ?? '')};
+  const PRESET_CACHE = new Map();
+  const INITIAL_ACTIVE_PRESET = ${safeJsonForInlineScript(opts.activePresetData ?? null)};
+  if (INITIAL_ACTIVE_PRESET && typeof INITIAL_ACTIVE_PRESET === 'object') {
+    PRESET_CACHE.set('in_use', cloneDeep(INITIAL_ACTIVE_PRESET));
+    if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(INITIAL_ACTIVE_PRESET));
+  }
+  const REGEX_BUCKETS = {
+    global: ${safeJsonForInlineScript(opts.globalRegexes ?? [])},
+    preset: ${safeJsonForInlineScript(opts.presetRegexes ?? [])},
+    character: ${safeJsonForInlineScript(opts.charRegexes ?? [])},
+  };
+  const PENDING_PRESET_MUTATIONS = new Map();
+  const PENDING_PRESET_GETS = new Map();
+  let presetReqSeq = 0;
+
+  function makeEmptyPreset(){
+    return {
+      settings: {
+        max_context: 200000, max_completion_tokens: 4096, reply_count: 1, should_stream: true,
+        temperature: 1, frequency_penalty: 0, presence_penalty: 0, repetition_penalty: 1,
+        top_p: 1, min_p: 0, top_k: 0, top_a: 0, seed: -1, squash_system_messages: false,
+        reasoning_effort: 'auto', request_thoughts: false, request_images: false,
+        enable_function_calling: false, enable_web_search: false,
+        allow_sending_images: 'disabled', allow_sending_videos: false,
+        character_name_prefix: 'none', wrap_user_messages_in_quotes: false,
+      },
+      prompts: [],
+      prompts_unused: [],
+      extensions: { regex_scripts: [], tavern_helper: { scripts: [], variables: {} } },
+    };
+  }
+  function deepMergePreset(target, patch){
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch;
+    const base = target && typeof target === 'object' && !Array.isArray(target) ? cloneDeep(target) : {};
+    const keys = Object.keys(patch);
+    for (let i = 0; i < keys.length; i++){
+      const k = keys[i];
+      const v = patch[k];
+      if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) {
+        base[k] = deepMergePreset(base[k], v);
+      } else if (v !== undefined) {
+        base[k] = cloneDeep(v);
+      }
+    }
+    return base;
+  }
+  function postPresetMutation(payload){
+    return new Promise((resolve) => {
+      const requestId = 'pm-' + (++presetReqSeq) + '-' + Date.now();
+      const timer = setTimeout(() => {
+        PENDING_PRESET_MUTATIONS.delete(requestId);
+        resolve(false);
+      }, 12000);
+      PENDING_PRESET_MUTATIONS.set(requestId, (ok) => {
+        clearTimeout(timer);
+        PENDING_PRESET_MUTATIONS.delete(requestId);
+        resolve(Boolean(ok));
+      });
+      try {
+        window.parent.postMessage(Object.assign({ widgetId: WID, requestId }, payload), '*');
+      } catch {
+        clearTimeout(timer);
+        PENDING_PRESET_MUTATIONS.delete(requestId);
+        resolve(false);
+      }
+    });
+  }
+  function prefetchPreset(name){
+    if (!name || name === 'in_use' || PRESET_CACHE.has(name)) return;
+    const requestId = 'pg-' + (++presetReqSeq) + '-' + Date.now();
+    PENDING_PRESET_GETS.set(requestId, (found, preset) => {
+      PENDING_PRESET_GETS.delete(requestId);
+      if (found && preset && typeof preset === 'object') {
+        PRESET_CACHE.set(name, cloneDeep(preset));
+      }
+    });
+    try {
+      window.parent.postMessage({ widgetId: WID, type: 'tavern:presetGet', requestId, name }, '*');
+    } catch {
+      PENDING_PRESET_GETS.delete(requestId);
+    }
+  }
+  function getPresetNames(){
+    return PRESET_NAMES.slice();
+  }
+  function getLoadedPresetName(){
+    return ACTIVE_PRESET_NAME || '';
+  }
+  function getPreset(preset_name){
+    const key = !preset_name || preset_name === 'in_use' ? 'in_use' : String(preset_name);
+    if (key === 'in_use' || (ACTIVE_PRESET_NAME && key === ACTIVE_PRESET_NAME)) {
+      const cur = PRESET_CACHE.get('in_use') || (ACTIVE_PRESET_NAME ? PRESET_CACHE.get(ACTIVE_PRESET_NAME) : null);
+      if (!cur) throw new Error('No active preset loaded');
+      return cloneDeep(cur);
+    }
+    if (PRESET_CACHE.has(key)) return cloneDeep(PRESET_CACHE.get(key));
+    try {
+      const parentCache = window.parent && window.parent.__tavernPresetCache;
+      if (parentCache && typeof parentCache.get === 'function' && parentCache.has(key)) {
+        const hit = parentCache.get(key);
+        PRESET_CACHE.set(key, cloneDeep(hit));
+        return cloneDeep(hit);
+      }
+    } catch {}
+    if (PRESET_NAMES.includes(key)) {
+      prefetchPreset(key);
+      return makeEmptyPreset();
+    }
+    throw new Error('Preset not found: ' + key);
+  }
+  async function replacePreset(preset_name, preset, _options){
+    const key = !preset_name || preset_name === 'in_use' ? 'in_use' : String(preset_name);
+    if (key !== 'in_use' && !PRESET_NAMES.includes(key) && !PRESET_CACHE.has(key)) {
+      throw new Error('Preset not found: ' + key);
+    }
+    const next = cloneDeep(preset && typeof preset === 'object' ? preset : makeEmptyPreset());
+    const isActive = key === 'in_use' || (ACTIVE_PRESET_NAME && key === ACTIVE_PRESET_NAME);
+    if (isActive) {
+      PRESET_CACHE.set('in_use', cloneDeep(next));
+      if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(next));
+      if (next.extensions && Array.isArray(next.extensions.regex_scripts)) {
+        REGEX_BUCKETS.preset = cloneDeep(next.extensions.regex_scripts);
+      }
+    } else {
+      PRESET_CACHE.set(key, cloneDeep(next));
+    }
+    await postPresetMutation({ type: 'tavern:presetReplace', name: key, preset: next, createIfMissing: false });
+    if (isActive) {
+      try { await eventEmit(eventTypes.PRESET_CHANGED, { name: ACTIVE_PRESET_NAME || key }); } catch {}
+      try { await eventEmit(eventTypes.OAI_PRESET_CHANGED_AFTER, { name: ACTIVE_PRESET_NAME || key }); } catch {}
+    }
+  }
+  async function setPreset(preset_name, partialPreset, options){
+    const current = getPreset(preset_name);
+    const merged = deepMergePreset(current, partialPreset);
+    await replacePreset(preset_name, merged, options);
+    return cloneDeep(merged);
+  }
+  async function updatePresetWith(preset_name, updater, options){
+    const current = getPreset(preset_name);
+    const result = typeof updater === 'function' ? await updater(current) : current;
+    const next = result && typeof result === 'object' ? result : current;
+    await replacePreset(preset_name, next, options);
+    return cloneDeep(next);
+  }
+  async function createPreset(preset_name, preset){
+    const key = String(preset_name || '').trim();
+    if (!key || key === 'in_use' || PRESET_NAMES.includes(key)) return false;
+    const next = cloneDeep(preset && typeof preset === 'object' ? preset : makeEmptyPreset());
+    PRESET_NAMES.push(key);
+    PRESET_CACHE.set(key, cloneDeep(next));
+    return await postPresetMutation({ type: 'tavern:presetReplace', name: key, preset: next, createIfMissing: true });
+  }
+  async function createOrReplacePreset(preset_name, preset, options){
+    const key = !preset_name || preset_name === 'in_use' ? 'in_use' : String(preset_name);
+    if (key !== 'in_use' && !PRESET_NAMES.includes(key)) {
+      await createPreset(key, preset);
+      return true;
+    }
+    await replacePreset(key, preset || makeEmptyPreset(), options);
+    return false;
+  }
+  async function deletePreset(preset_name){
+    const key = String(preset_name || '').trim();
+    if (!key || key === 'in_use' || !PRESET_NAMES.includes(key)) return false;
+    PRESET_NAMES = PRESET_NAMES.filter((n) => n !== key);
+    PRESET_CACHE.delete(key);
+    if (ACTIVE_PRESET_NAME === key) {
+      ACTIVE_PRESET_NAME = '';
+      PRESET_CACHE.delete('in_use');
+    }
+    return await postPresetMutation({ type: 'tavern:presetDelete', name: key });
+  }
+  async function renamePreset(preset_name, new_name){
+    const oldKey = String(preset_name || '').trim();
+    const nextKey = String(new_name || '').trim();
+    if (!oldKey || !nextKey || oldKey === 'in_use' || nextKey === 'in_use') return false;
+    const idx = PRESET_NAMES.indexOf(oldKey);
+    if (idx === -1) return false;
+    PRESET_NAMES[idx] = nextKey;
+    if (PRESET_CACHE.has(oldKey)) {
+      PRESET_CACHE.set(nextKey, PRESET_CACHE.get(oldKey));
+      PRESET_CACHE.delete(oldKey);
+    }
+    if (ACTIVE_PRESET_NAME === oldKey) ACTIVE_PRESET_NAME = nextKey;
+    return await postPresetMutation({ type: 'tavern:presetRename', name: oldKey, newName: nextKey });
+  }
+  function loadPreset(preset_name){
+    const key = String(preset_name || '').trim();
+    if (!key || key === 'in_use' || !PRESET_NAMES.includes(key)) return false;
+    ACTIVE_PRESET_NAME = key;
+    if (PRESET_CACHE.has(key)) PRESET_CACHE.set('in_use', cloneDeep(PRESET_CACHE.get(key)));
+    void postPresetMutation({ type: 'tavern:presetLoad', name: key });
+    return true;
+  }
+
+  function isCharacterTavernRegexesEnabled(){ return true; }
+  function getTavernRegexes(option){
+    if (!option || option.type === undefined) {
+      const scope = (option && option.scope) || 'all';
+      const enableState = (option && option.enable_state) || 'all';
+      let list = [];
+      if (scope === 'all' || scope === 'global') {
+        list = list.concat(REGEX_BUCKETS.global.map((r) => Object.assign({}, cloneDeep(r), { scope: 'global' })));
+      }
+      if (scope === 'all' || scope === 'character') {
+        list = list.concat(REGEX_BUCKETS.character.map((r) => Object.assign({}, cloneDeep(r), { scope: 'character' })));
+      }
+      if (enableState === 'enabled') list = list.filter((r) => Boolean(r.enabled));
+      else if (enableState === 'disabled') list = list.filter((r) => !r.enabled);
+      return list;
+    }
+    if (option.type === 'global') return cloneDeep(REGEX_BUCKETS.global);
+    if (option.type === 'character') return cloneDeep(REGEX_BUCKETS.character);
+    if (option.type === 'preset') {
+      const targetName = option.name || 'in_use';
+      if (targetName === 'in_use' || targetName === ACTIVE_PRESET_NAME) {
+        return cloneDeep(REGEX_BUCKETS.preset);
+      }
+      try {
+        const p = getPreset(targetName);
+        return cloneDeep((p.extensions && Array.isArray(p.extensions.regex_scripts)) ? p.extensions.regex_scripts : []);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+  async function replaceTavernRegexes(regexes, option){
+    const arr = Array.isArray(regexes) ? cloneDeep(regexes) : [];
+    for (let i = 0; i < arr.length; i++){
+      if (arr[i] && arr[i].script_name === '') arr[i].script_name = '未命名-' + (arr[i].id || i);
+    }
+    if (!option || option.type === undefined) {
+      const scope = (option && option.scope) || 'all';
+      if (scope === 'all' || scope === 'global') {
+        const g = arr.filter((r) => r.scope === 'global');
+        REGEX_BUCKETS.global = cloneDeep(g);
+        await postPresetMutation({ type: 'tavern:regexReplace', scope: 'global', regexes: g });
+      }
+      if (scope === 'all' || scope === 'character') {
+        const c = arr.filter((r) => r.scope === 'character');
+        REGEX_BUCKETS.character = cloneDeep(c);
+        await postPresetMutation({ type: 'tavern:regexReplace', scope: 'character', regexes: c });
+      }
+      return;
+    }
+    if (option.type === 'global') {
+      REGEX_BUCKETS.global = cloneDeep(arr);
+      await postPresetMutation({ type: 'tavern:regexReplace', scope: 'global', regexes: arr });
+    } else if (option.type === 'character') {
+      if (!option.name || option.name === 'current') REGEX_BUCKETS.character = cloneDeep(arr);
+      await postPresetMutation({ type: 'tavern:regexReplace', scope: 'character', targetName: option.name, regexes: arr });
+    } else if (option.type === 'preset') {
+      const targetName = option.name || 'in_use';
+      if (targetName === 'in_use' || targetName === ACTIVE_PRESET_NAME) {
+        REGEX_BUCKETS.preset = cloneDeep(arr);
+        const cur = PRESET_CACHE.get('in_use');
+        if (cur && cur.extensions) cur.extensions.regex_scripts = cloneDeep(arr);
+      }
+      await postPresetMutation({ type: 'tavern:regexReplace', scope: 'preset', targetName, regexes: arr });
+    }
+  }
+  async function updateTavernRegexesWith(updater, option){
+    const current = getTavernRegexes(option);
+    const result = typeof updater === 'function' ? await updater(current) : current;
+    const next = Array.isArray(result) ? result : current;
+    await replaceTavernRegexes(next, option);
+    return cloneDeep(next);
+  }
+
+  // Convert TavernPreset <-> native ST OpenAI settings object for SillyTavern.getContext().getPresetManager('openai')
+  function tavernPresetToOaiSettings(tp){
+    const p = tp && typeof tp === 'object' ? tp : makeEmptyPreset();
+    const s = p.settings || {};
+    const prompts = (Array.isArray(p.prompts) ? p.prompts : []).map((item) => {
+      const isPh = isPresetPlaceholderPrompt(item);
+      const isSys = isPresetSystemPrompt(item);
+      return {
+        identifier: item.id,
+        name: item.name,
+        enabled: Boolean(item.enabled),
+        role: item.role || 'system',
+        content: isPh ? undefined : (item.content ?? ''),
+        system_prompt: isSys || isPh,
+        marker: isPh,
+        injection_position: item.position && item.position.type === 'in_chat' ? 1 : 0,
+        injection_depth: item.position && typeof item.position.depth === 'number' ? item.position.depth : 4,
+        injection_order: item.position && typeof item.position.order === 'number' ? item.position.order : 100,
+        forbid_overrides: false,
+      };
+    });
+    const order = prompts.map((item) => ({ identifier: item.identifier, enabled: Boolean(item.enabled) }));
+    const oaiRegex = (p.extensions && Array.isArray(p.extensions.regex_scripts) ? p.extensions.regex_scripts : []).map((r) => ({
+      id: r.id,
+      scriptName: r.script_name,
+      disabled: !r.enabled,
+      findRegex: r.find_regex,
+      replaceString: r.replace_string,
+      trimStrings: r.trim_strings || [],
+      placement: [
+        ...(r.source && r.source.user_input ? [1] : []),
+        ...(r.source && r.source.ai_output ? [2] : []),
+        ...(r.source && r.source.slash_command ? [3] : []),
+        ...(r.source && r.source.world_info ? [5] : []),
+        ...(r.source && r.source.reasoning ? [6] : []),
+      ],
+      markdownOnly: Boolean(r.destination && r.destination.display),
+      promptOnly: Boolean(r.destination && r.destination.prompt),
+      runOnEdit: Boolean(r.run_on_edit),
+      minDepth: r.min_depth ?? null,
+      maxDepth: r.max_depth ?? null,
+    }));
+    return {
+      openai_max_context: s.max_context ?? 200000,
+      openai_max_tokens: s.max_completion_tokens ?? 4096,
+      temperature: s.temperature ?? 1,
+      temp_openai: s.temperature ?? 1,
+      top_p: s.top_p ?? 1,
+      top_p_openai: s.top_p ?? 1,
+      top_k: s.top_k ?? 0,
+      top_k_openai: s.top_k ?? 0,
+      top_a: s.top_a ?? 0,
+      top_a_openai: s.top_a ?? 0,
+      min_p: s.min_p ?? 0,
+      min_p_openai: s.min_p ?? 0,
+      frequency_penalty: s.frequency_penalty ?? 0,
+      freq_pen_openai: s.frequency_penalty ?? 0,
+      presence_penalty: s.presence_penalty ?? 0,
+      pres_pen_openai: s.presence_penalty ?? 0,
+      repetition_penalty: s.repetition_penalty ?? 1,
+      repetition_penalty_openai: s.repetition_penalty ?? 1,
+      seed: s.seed ?? -1,
+      stream_openai: Boolean(s.should_stream ?? true),
+      prompts,
+      prompt_order: [{ character_id: 100001, order }],
+      extensions: Object.assign({}, p.extensions || {}, { regex_scripts: oaiRegex }),
+    };
+  }
+  function createPresetManagerShim(){
+    let workingOai = null;
+    const refreshWorking = () => {
+      try { workingOai = tavernPresetToOaiSettings(getPreset('in_use')); }
+      catch { workingOai = tavernPresetToOaiSettings(makeEmptyPreset()); }
+      return workingOai;
+    };
+    return {
+      apiId: 'openai',
+      getAllPresets: () => getPresetNames(),
+      getSelectedPresetName: () => getLoadedPresetName(),
+      getPresetList: () => {
+        const names = getPresetNames();
+        const preset_names = {};
+        const presets = names.map((n, idx) => {
+          preset_names[n] = idx;
+          try { return tavernPresetToOaiSettings(getPreset(n)); }
+          catch { return tavernPresetToOaiSettings(makeEmptyPreset()); }
+        });
+        return { presets, preset_names, settings: refreshWorking() };
+      },
+      getCompletionPresetByName: (name) => {
+        try { return tavernPresetToOaiSettings(getPreset(name)); } catch { return null; }
+      },
+      savePreset: async (name, settings) => {
+        const target = name || getLoadedPresetName() || 'in_use';
+        const payload = settings || workingOai || refreshWorking();
+        await postPresetMutation({ type: 'tavern:presetReplace', name: target, preset: payload, createIfMissing: !PRESET_NAMES.includes(target) });
+        if (target !== 'in_use' && !PRESET_NAMES.includes(target)) PRESET_NAMES.push(target);
+        return true;
+      },
+      selectPreset: (name) => loadPreset(name),
+      saveSettings: async () => {
+        if (workingOai) {
+          await postPresetMutation({ type: 'tavern:presetReplace', name: 'in_use', preset: workingOai, createIfMissing: false });
+        }
+      },
+    };
+  }
+  const presetManagerShim = createPresetManagerShim();
+
   const TavernHelper = {
     getVariables,
     getAllVariables,
@@ -2412,6 +2812,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     getIframeName,
     getCurrentCharacterName,
     getCharData,
+    isPresetNormalPrompt,
+    isPresetSystemPrompt,
+    isPresetPlaceholderPrompt,
+    getPresetNames,
+    getLoadedPresetName,
+    getPreset,
+    replacePreset,
+    setPreset,
+    updatePresetWith,
+    createPreset,
+    createOrReplacePreset,
+    deletePreset,
+    renamePreset,
+    loadPreset,
+    isCharacterTavernRegexesEnabled,
+    getTavernRegexes,
+    replaceTavernRegexes,
+    updateTavernRegexesWith,
   };
   function buildChatMetadataSnapshot(){
     return { variables: getVariables({ type: 'chat' }) };
@@ -2419,6 +2837,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
+  const POPUP_TYPE_FALLBACK = { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 };
+  const POPUP_RESULT_FALLBACK = { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null };
+  function hostPopupApi(){
+    try {
+      const pSt = window.parent !== window ? window.parent.SillyTavern : null;
+      if (pSt && typeof pSt.callGenericPopup === 'function') return pSt;
+    } catch {}
+    return null;
+  }
+  function callGenericPopup(content, type, inputValue, options){
+    const h = hostPopupApi();
+    if (h) return h.callGenericPopup(content, type, inputValue, options);
+    if (type === POPUP_TYPE_FALLBACK.INPUT) return Promise.resolve(inputValue ?? '');
+    return Promise.resolve(POPUP_RESULT_FALLBACK.AFFIRMATIVE);
+  }
+  function PopupCompat(content, type, inputValue, options){
+    const h = hostPopupApi();
+    if (h && typeof h.Popup === 'function') return new h.Popup(content, type, inputValue, options);
+    return { show: () => callGenericPopup(content, type, inputValue, options), complete: () => Promise.resolve() };
+  }
   const SillyTavern = {
     name1: USER,
     name2: CHAR,
@@ -2427,6 +2865,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     get chatId(){ return chatId; },
     onlineStatus: 'connected',
     isSendPress: false,
+    POPUP_TYPE: POPUP_TYPE_FALLBACK,
+    POPUP_RESULT: POPUP_RESULT_FALLBACK,
+    Popup: PopupCompat,
+    callGenericPopup,
+    getPresetManager: () => presetManagerShim,
     getCurrentChatId: () => chatId,
     get characters(){ return [getCharData()]; },
     get chat(){ return contextChat(); },
@@ -2445,6 +2888,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         chatId,
         onlineStatus: 'connected',
         isSendPress: false,
+        POPUP_TYPE: POPUP_TYPE_FALLBACK,
+        POPUP_RESULT: POPUP_RESULT_FALLBACK,
+        Popup: PopupCompat,
+        callGenericPopup,
+        getPresetManager: () => presetManagerShim,
         getCurrentChatId: () => chatId,
         eventSource, eventTypes, getRequestHeaders,
         characters: [getCharData()],
@@ -3096,8 +3544,40 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.getIframeName = getIframeName;
   window.getCurrentCharacterName = getCurrentCharacterName;
   window.getCharData = getCharData;
+  Object.assign(window, {
+    isPresetNormalPrompt,
+    isPresetSystemPrompt,
+    isPresetPlaceholderPrompt,
+    getPresetNames,
+    getLoadedPresetName,
+    getPreset,
+    replacePreset,
+    setPreset,
+    updatePresetWith,
+    createPreset,
+    createOrReplacePreset,
+    deletePreset,
+    renamePreset,
+    loadPreset,
+    isCharacterTavernRegexesEnabled,
+    getTavernRegexes,
+    replaceTavernRegexes,
+    updateTavernRegexesWith,
+    callGenericPopup,
+    Popup: PopupCompat,
+    POPUP_TYPE: POPUP_TYPE_FALLBACK,
+    POPUP_RESULT: POPUP_RESULT_FALLBACK,
+  });
   window.TavernHelper = TavernHelper;
   window.SillyTavern = SillyTavern;
+  if (${opts.helperRuntime ? 'true' : 'false'}) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.TavernHelper = TavernHelper;
+        window.parent.__tavernPresetManager = presetManagerShim;
+      }
+    } catch {}
+  }
   window.Mvu = Mvu;
   window.registerMvuSchema = registerMvuSchema;
   window.registerVariableSchema = registerVariableSchemaUiOnly;
@@ -3245,6 +3725,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (msg.type === 'tavern:mutateMessagesResult' && typeof msg.requestId === 'string') {
       const pending = PENDING_MSG_REQS.get(msg.requestId);
       if (pending) pending.resolve(Array.isArray(msg.results) ? msg.results : []);
+      return;
+    }
+    if (msg.type === 'tavern:presetMutationResult' && typeof msg.requestId === 'string') {
+      const resolve = PENDING_PRESET_MUTATIONS.get(msg.requestId);
+      if (resolve) resolve(Boolean(msg.ok));
+      return;
+    }
+    if (msg.type === 'tavern:presetGetResponse' && typeof msg.requestId === 'string') {
+      const resolve = PENDING_PRESET_GETS.get(msg.requestId);
+      if (resolve) resolve(Boolean(msg.found), msg.preset || null);
+      return;
+    }
+    if (msg.type === 'tavern:presetSync') {
+      if (Array.isArray(msg.presetNames)) PRESET_NAMES = msg.presetNames.slice();
+      if (typeof msg.activePresetName === 'string') ACTIVE_PRESET_NAME = msg.activePresetName;
+      if (msg.activePresetData && typeof msg.activePresetData === 'object') {
+        PRESET_CACHE.set('in_use', cloneDeep(msg.activePresetData));
+        if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(msg.activePresetData));
+      }
+      if (Array.isArray(msg.globalRegexes)) REGEX_BUCKETS.global = cloneDeep(msg.globalRegexes);
+      if (Array.isArray(msg.presetRegexes)) REGEX_BUCKETS.preset = cloneDeep(msg.presetRegexes);
+      if (Array.isArray(msg.charRegexes)) REGEX_BUCKETS.character = cloneDeep(msg.charRegexes);
       return;
     }
     if (msg.type === 'tavern:worldbookSync') {

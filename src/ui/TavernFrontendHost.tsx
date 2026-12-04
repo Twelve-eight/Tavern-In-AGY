@@ -34,6 +34,12 @@ export interface CardFrontendPayload {
   worldbookNames?: string[];
   charWorldbookName?: string | null;
   charData?: SandboxCharData;
+  presetNames?: string[];
+  activePresetName?: string | null;
+  activePresetData?: Record<string, unknown> | null;
+  globalRegexes?: Record<string, unknown>[];
+  presetRegexes?: Record<string, unknown>[];
+  charRegexes?: Record<string, unknown>[];
 }
 
 interface TavernFrontendHostProps {

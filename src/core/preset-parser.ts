@@ -3,6 +3,7 @@ import type { Preset, PresetPromptItem, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { extractOriginsFromText, extractTavernHelperScripts } from './card-parser.js';
 import { isRegexImportJson } from './regex-parser.js';
+import { isHelperScriptImportJson } from './tavern-helper-compat.js';
 
 const SAMPLING_KEYS = [
   'temperature',
@@ -34,6 +35,9 @@ export function parsePresetJson(
 ): Preset {
   if (isRegexImportJson(raw)) {
     throw new Error('这是独立正则 JSON，请使用「导入正则 JSON」。');
+  }
+  if (isHelperScriptImportJson(raw)) {
+    throw new Error('这是独立酒馆助手脚本 JSON，请使用「导入助手脚本 JSON」。');
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Preset JSON must be an object');

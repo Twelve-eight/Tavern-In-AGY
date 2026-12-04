@@ -11,6 +11,8 @@ import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
+import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './st-popup';
+import { isHelperScriptImportJson } from '../core/tavern-helper-compat';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
@@ -209,6 +211,7 @@ interface BootstrapData {
   activeChatSlot?: string;
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
+  globalHelperScripts?: HelperScriptSummary[];
   activeDisplayRegexScripts?: RegexScript[];
   dataDir: string;
 }
@@ -280,6 +283,11 @@ export function AppView() {
     if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
   }, [helperNotice]);
   const [presetSearch, setPresetSearch] = useState('');
+  const [showGlobalHelperList, setShowGlobalHelperList] = useState(true);
+  const [showExtMenu, setShowExtMenu] = useState(false);
+  const presetCacheRef = useRef<Map<string, Record<string, unknown>>>(new Map());
+  const presetWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const presetRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const readOnly = false;
   const [hostCanMessage, setHostCanMessage] = useState(false);
@@ -855,6 +863,19 @@ export function AppView() {
         stageRegexImport({ scope: 'preset', targetId }, file.name, jsonText, raw);
         return;
       }
+      if (isHelperScriptImportJson(raw)) {
+        const staged = await stageUploadText(jsonText, `酒馆助手脚本 ${file.name}`);
+        if (!staged) return;
+        const ok = await callTool('story_app_import_helper_script', {
+          filename: file.name,
+          ...staged,
+          mode: 'append',
+        });
+        if (ok) {
+          setStatusMsg(`已识别独立酒馆助手脚本，自动导入到「全局酒馆助手脚本」: ${file.name}`);
+        }
+        return;
+      }
       const staged = await stageUploadText(jsonText, `预设 ${file.name}`);
       if (!staged) return;
       const ok = await callTool('story_app_import_preset', {
@@ -869,6 +890,29 @@ export function AppView() {
       if (request === regexFileRequestRef.current) {
         setStatusMsg(`导入预设失败: ${err instanceof Error ? err.message : String(err)}`);
       }
+    }
+  }
+
+  async function handleGlobalHelperUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setStatusMsg(`正在导入全局酒馆助手脚本 ${file.name}...`);
+    try {
+      const jsonText = await file.text();
+      JSON.parse(jsonText);
+      const staged = await stageUploadText(jsonText, `酒馆助手脚本 ${file.name}`);
+      if (!staged) return;
+      const ok = await callTool('story_app_import_helper_script', {
+        filename: file.name,
+        ...staged,
+        mode: 'append',
+      });
+      if (ok) {
+        setStatusMsg(`已导入全局酒馆助手脚本: ${file.name}`);
+      }
+    } catch (err) {
+      setStatusMsg(`导入助手脚本失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -1293,6 +1337,8 @@ export function AppView() {
         window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextData }, '*');
       },
       eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+      POPUP_TYPE, POPUP_RESULT, Popup, callGenericPopup,
+      getPresetManager: () => (window as unknown as { __tavernPresetManager?: unknown }).__tavernPresetManager,
       ToolManager: toolRegistry.ToolManager,
       registerFunctionTool: toolRegistry.registerFunctionTool,
       unregisterFunctionTool: toolRegistry.unregisterFunctionTool,
@@ -1302,10 +1348,29 @@ export function AppView() {
   const contextReader = useRef(readContext);
   useLayoutEffect(() => { contextReader.current = readContext; });
   useLayoutEffect(() => {
-    const host = window as Window & { SillyTavern?: { getContext: () => unknown } };
+    const host = window as Window & {
+      SillyTavern?: Record<string, unknown>;
+      Popup?: typeof Popup;
+      callGenericPopup?: typeof callGenericPopup;
+      POPUP_TYPE?: typeof POPUP_TYPE;
+      POPUP_RESULT?: typeof POPUP_RESULT;
+      __tavernPresetCache?: Map<string, Record<string, unknown>>;
+    };
     const previous = host.SillyTavern;
     const originalFetch = window.fetch;
-    host.SillyTavern = { getContext: () => contextReader.current() };
+    host.SillyTavern = {
+      getContext: () => contextReader.current(),
+      POPUP_TYPE,
+      POPUP_RESULT,
+      Popup,
+      callGenericPopup,
+      getPresetManager: () => (window as unknown as { __tavernPresetManager?: unknown }).__tavernPresetManager,
+    };
+    host.Popup = Popup;
+    host.callGenericPopup = callGenericPopup;
+    host.POPUP_TYPE = POPUP_TYPE;
+    host.POPUP_RESULT = POPUP_RESULT;
+    host.__tavernPresetCache = presetCacheRef.current;
     const worldFetch = createWorldInfoFetch(originalFetch.bind(window), name => contextReader.current().loadWorldInfo(name), document.baseURI);
     window.fetch = createChatApiFetch(worldFetch, handleApiProxy, document.baseURI);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
@@ -1317,8 +1382,8 @@ export function AppView() {
   }, [handleApiProxy, handleExportFile]);
 
   const enabledHelperSig = useMemo(() => {
-    return JSON.stringify([activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts]);
-  }, [activeCard, activePreset]);
+    return JSON.stringify([activeCard?.id, activePreset?.id, data?.globalHelperScripts, activeCard?.helperScripts, activePreset?.helperScripts]);
+  }, [activeCard, activePreset, data?.globalHelperScripts]);
   const cardRegexRevision = activeCard?.regexRevision;
 
   useEffect(() => {
@@ -1351,7 +1416,8 @@ export function AppView() {
     const needsFrontend =
       Boolean(activeCard?.hasHelperScripts) ||
       Boolean(activeCard?.hasFrontendHtml) ||
-      Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
+      Boolean(activePreset?.helperScripts?.some((s) => s.enabled)) ||
+      Boolean(data?.globalHelperScripts?.some((s) => s.enabled));
     if (!needsFrontend || data?.panelPreview) {
       if (!needsFrontend) setCardFrontend(current => current?.htmlTemplates.length ? null : current);
       setMvuSchemaCount(0);
@@ -1364,7 +1430,12 @@ export function AppView() {
       .then((res) => {
         if (cancelled || res?.isError) return;
         const sc = res?.structuredContent as CardFrontendPayload | undefined;
-        if (sc) setCardFrontend(sc);
+        if (sc) {
+          if (sc.activePresetName && sc.activePresetData) {
+            presetCacheRef.current.set(sc.activePresetName, sc.activePresetData);
+          }
+          setCardFrontend(sc);
+        }
       })
       .catch(() => {
         // ignore transient errors
@@ -1374,6 +1445,144 @@ export function AppView() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabledHelperSig, cardRegexRevision, activeCard?.hasFrontendHtml, data?.panelPreview]);
+
+  const schedulePresetBootstrapRefresh = useCallback(() => {
+    if (presetRefreshTimerRef.current) clearTimeout(presetRefreshTimerRef.current);
+    presetRefreshTimerRef.current = setTimeout(() => {
+      presetRefreshTimerRef.current = null;
+      const app = appRef.current;
+      if (!app) return;
+      void callAppTool(app, 'story_app_bootstrap', {})
+        .then((res) => {
+          if (res?.isError) return;
+          const sc = res?.structuredContent as BootstrapData | undefined;
+          if (sc && sc.config) setData(sc);
+        })
+        .catch(() => {
+          // ignore transient refresh failure
+        });
+    }, 350);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (presetRefreshTimerRef.current) clearTimeout(presetRefreshTimerRef.current);
+    };
+  }, []);
+
+  const handleGetPreset = useCallback(async (name: string) => {
+    const app = appRef.current;
+    if (!app) return { found: false, preset: null };
+    try {
+      const res = await callAppTool(app, 'story_app_get_preset_full', { name });
+      if (res?.isError) return { found: false, preset: null };
+      const sc = res?.structuredContent as { found?: boolean; name?: string; preset?: Record<string, unknown> | null } | undefined;
+      if (sc?.found && sc.preset) {
+        if (sc.name) presetCacheRef.current.set(sc.name, sc.preset);
+        return { found: true, preset: sc.preset };
+      }
+      return { found: false, preset: null };
+    } catch {
+      return { found: false, preset: null };
+    }
+  }, []);
+
+  const handleReplacePreset = useCallback((name: string, preset: Record<string, unknown>, createIfMissing?: boolean) => {
+    const app = appRef.current;
+    if (!app || readOnly) return Promise.resolve(false);
+    const task = presetWriteQueueRef.current.then(async () => {
+      const res = await callAppTool(app, 'story_app_replace_preset', {
+        name,
+        preset,
+        createIfMissing: Boolean(createIfMissing),
+        receiptOnly: true,
+      });
+      if (res?.isError) return false;
+      const sc = res?.structuredContent as { ok?: boolean; changed?: boolean; name?: string } | undefined;
+      if (sc?.name) presetCacheRef.current.set(sc.name, preset);
+      if (sc?.changed) schedulePresetBootstrapRefresh();
+      return Boolean(sc?.ok);
+    }, () => false);
+    presetWriteQueueRef.current = task.catch(() => false);
+    return task;
+  }, [readOnly, schedulePresetBootstrapRefresh]);
+
+  const handleLoadPreset = useCallback((name: string) => {
+    const app = appRef.current;
+    if (!app || readOnly) return Promise.resolve(false);
+    const task = presetWriteQueueRef.current.then(async () => {
+      const res = await callAppTool(app, 'story_app_load_preset_by_name', { name });
+      if (res?.isError) return false;
+      const sc = res?.structuredContent as BootstrapData | { ok?: boolean } | undefined;
+      if (sc && 'config' in sc && sc.config) {
+        setData(sc);
+        return true;
+      }
+      return Boolean((sc as { ok?: boolean } | undefined)?.ok);
+    }, () => false);
+    presetWriteQueueRef.current = task.catch(() => false);
+    return task;
+  }, [readOnly]);
+
+  const handleDeletePreset = useCallback((name: string) => {
+    const app = appRef.current;
+    if (!app || readOnly) return Promise.resolve(false);
+    const task = presetWriteQueueRef.current.then(async () => {
+      const res = await callAppTool(app, 'story_app_delete_preset_by_name', { name });
+      if (res?.isError) return false;
+      const sc = res?.structuredContent as { ok?: boolean; deleted?: boolean } | undefined;
+      if (sc?.deleted) {
+        presetCacheRef.current.delete(name);
+        schedulePresetBootstrapRefresh();
+      }
+      return Boolean(sc?.deleted);
+    }, () => false);
+    presetWriteQueueRef.current = task.catch(() => false);
+    return task;
+  }, [readOnly, schedulePresetBootstrapRefresh]);
+
+  const handleRenamePreset = useCallback((name: string, newName: string) => {
+    const app = appRef.current;
+    if (!app || readOnly) return Promise.resolve(false);
+    const task = presetWriteQueueRef.current.then(async () => {
+      const res = await callAppTool(app, 'story_app_rename_preset', { name, newName });
+      if (res?.isError) return false;
+      const sc = res?.structuredContent as { ok?: boolean } | undefined;
+      if (sc?.ok) {
+        const cached = presetCacheRef.current.get(name);
+        if (cached) {
+          presetCacheRef.current.delete(name);
+          presetCacheRef.current.set(newName, cached);
+        }
+        schedulePresetBootstrapRefresh();
+      }
+      return Boolean(sc?.ok);
+    }, () => false);
+    presetWriteQueueRef.current = task.catch(() => false);
+    return task;
+  }, [readOnly, schedulePresetBootstrapRefresh]);
+
+  const handleReplaceRegexes = useCallback(
+    (scope: 'global' | 'preset' | 'character', regexes: Record<string, unknown>[], targetName?: string) => {
+      const app = appRef.current;
+      if (!app || readOnly) return Promise.resolve(false);
+      const task = presetWriteQueueRef.current.then(async () => {
+        const res = await callAppTool(app, 'story_app_replace_regexes', {
+          scope,
+          targetName,
+          regexes,
+          receiptOnly: true,
+        });
+        if (res?.isError) return false;
+        const sc = res?.structuredContent as { ok?: boolean; changed?: boolean } | undefined;
+        if (sc?.changed) schedulePresetBootstrapRefresh();
+        return Boolean(sc?.ok);
+      }, () => false);
+      presetWriteQueueRef.current = task.catch(() => false);
+      return task;
+    },
+    [readOnly, schedulePresetBootstrapRefresh],
+  );
 
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
@@ -2028,6 +2237,12 @@ export function AppView() {
         onSettlementPreview={readOnly ? showSettlementPreview : undefined}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
+        onGetPreset={handleGetPreset}
+        onReplacePreset={handleReplacePreset}
+        onLoadPreset={handleLoadPreset}
+        onDeletePreset={handleDeletePreset}
+        onRenamePreset={handleRenamePreset}
+        onReplaceRegexes={handleReplaceRegexes}
         onMutateMessages={readOnly ? undefined : handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
@@ -2485,6 +2700,38 @@ export function AppView() {
 
           <div className="composer-dock">
             <div className="script-shortcuts">
+              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                <button
+                  id="extensionsMenuButton"
+                  type="button"
+                  className="btn btn-xs"
+                  title="扩展菜单（SillyTavern #extensionsMenu 兼容挂载点）"
+                  onClick={() => setShowExtMenu((v) => !v)}
+                >
+                  🪄 扩展
+                </button>
+                <div
+                  id="extensionsMenu"
+                  style={{
+                    display: showExtMenu ? 'flex' : 'none',
+                    flexDirection: 'column',
+                    gap: 4,
+                    position: 'absolute',
+                    bottom: '100%',
+                    left: 0,
+                    marginBottom: 6,
+                    minWidth: 180,
+                    maxHeight: 260,
+                    overflowY: 'auto',
+                    padding: 6,
+                    zIndex: 9000,
+                    background: 'var(--bg-card, #1b1b22)',
+                    border: '1px solid var(--border, #343444)',
+                    borderRadius: 6,
+                    boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+                  }}
+                />
+              </div>
               {frontend?.helperScripts.flatMap(script => {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
                 const id = script.id;
@@ -2792,6 +3039,67 @@ export function AppView() {
                   </div>
                 </div>
               )}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div
+                  className="section-header"
+                  onClick={() => setShowGlobalHelperList((v) => !v)}
+                >
+                  <span>
+                    {showGlobalHelperList ? '▾' : '▸'} 全局酒馆助手脚本（TavernHelper）
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                    <span className="muted">
+                      {(data.globalHelperScripts ?? []).filter((s) => s.enabled).length}/{(data.globalHelperScripts ?? []).length}
+                    </span>
+                    <label className="btn btn-xs">
+                      + 导入助手脚本 JSON
+                      <input type="file" accept=".json" hidden onChange={handleGlobalHelperUpload} />
+                    </label>
+                  </div>
+                </div>
+                {showGlobalHelperList && (data.globalHelperScripts ?? []).length > 0 && (
+                  <div className="st-prompt-list">
+                    {(data.globalHelperScripts ?? []).map((s) => (
+                      <div
+                        key={s.index}
+                        className={`st-prompt-row ${s.enabled ? '' : 'disabled'}`}
+                      >
+                        <div className="st-prompt-left">
+                          <span className="st-star">⚙</span>
+                          <span className="st-prompt-name" title={s.name}>
+                            {s.name}
+                          </span>
+                          <span className="badge">{Math.max(1, Math.round(s.charLength / 1024))} KB</span>
+                        </div>
+                        <div className="st-prompt-right" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <label className="st-switch">
+                            <input
+                              type="checkbox"
+                              checked={s.enabled}
+                              onChange={(e) =>
+                                callTool('story_app_toggle_global_helper', {
+                                  index: s.index,
+                                  enabled: e.target.checked,
+                                })
+                              }
+                            />
+                            <span className="st-slider" />
+                          </label>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            title="删除该全局脚本"
+                            onClick={() => callTool('story_app_delete_global_helper', { index: s.index })}
+                          >
+                            删
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               {renderRegexManager('全局正则脚本', { scope: 'global' }, data.globalRegexRevision, data.globalRegexScripts)}
 

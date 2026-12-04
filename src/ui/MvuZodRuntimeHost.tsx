@@ -41,6 +41,12 @@ interface MvuZodRuntimeHostProps {
   onSettlementPreview?: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
+  onGetPreset?: (name: string) => Promise<{ found: boolean; preset: Record<string, unknown> | null }>;
+  onReplacePreset?: (name: string, preset: Record<string, unknown>, createIfMissing?: boolean) => Promise<boolean>;
+  onLoadPreset?: (name: string) => Promise<boolean>;
+  onDeletePreset?: (name: string) => Promise<boolean>;
+  onRenamePreset?: (name: string, newName: string) => Promise<boolean>;
+  onReplaceRegexes?: (scope: 'global' | 'preset' | 'character', regexes: Record<string, unknown>[], targetName?: string) => Promise<boolean>;
   onMutateMessages?: SandboxMessageMutator;
   onSchemaCountChange?: (count: number) => void;
   onScriptError?: (scriptName: string, message: string) => void;
@@ -71,6 +77,12 @@ export function MvuZodRuntimeHost({
   onSettlementPreview,
   onGetWorldbook,
   onReplaceWorldbook,
+  onGetPreset,
+  onReplacePreset,
+  onLoadPreset,
+  onDeletePreset,
+  onRenamePreset,
+  onReplaceRegexes,
   onMutateMessages,
   onSchemaCountChange,
   onScriptError,
@@ -205,6 +217,113 @@ export function MvuZodRuntimeHost({
         }
       } else if (msg.type === 'tavern:worldbookReplace' && typeof msg.bookName === 'string' && Array.isArray(msg.entries)) {
         onReplaceWorldbook?.(msg.bookName, msg.entries as SandboxWorldbookEntry[], Boolean(msg.allowEmpty));
+      } else if (msg.type === 'tavern:presetGet' && typeof msg.requestId === 'string' && typeof msg.name === 'string') {
+        const reqId = msg.requestId;
+        const pName = msg.name;
+        const reply = (found: boolean, preset: Record<string, unknown> | null) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:presetGetResponse', requestId: reqId, name: pName, found, preset },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (onGetPreset) {
+          void onGetPreset(pName).then(
+            (res) => reply(res.found, res.preset),
+            () => reply(false, null),
+          );
+        } else {
+          reply(false, null);
+        }
+      } else if (msg.type === 'tavern:presetReplace' && typeof msg.requestId === 'string' && typeof msg.name === 'string' && msg.preset && typeof msg.preset === 'object') {
+        const reqId = msg.requestId;
+        const reply = (ok: boolean) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:presetMutationResult', requestId: reqId, ok },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (onReplacePreset) {
+          void onReplacePreset(msg.name, msg.preset as Record<string, unknown>, Boolean(msg.createIfMissing)).then(reply, () => reply(false));
+        } else {
+          reply(false);
+        }
+      } else if (msg.type === 'tavern:presetLoad' && typeof msg.requestId === 'string' && typeof msg.name === 'string') {
+        const reqId = msg.requestId;
+        const reply = (ok: boolean) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:presetMutationResult', requestId: reqId, ok },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (onLoadPreset) {
+          void onLoadPreset(msg.name).then(reply, () => reply(false));
+        } else {
+          reply(false);
+        }
+      } else if (msg.type === 'tavern:presetDelete' && typeof msg.requestId === 'string' && typeof msg.name === 'string') {
+        const reqId = msg.requestId;
+        const reply = (ok: boolean) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:presetMutationResult', requestId: reqId, ok },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (onDeletePreset) {
+          void onDeletePreset(msg.name).then(reply, () => reply(false));
+        } else {
+          reply(false);
+        }
+      } else if (msg.type === 'tavern:presetRename' && typeof msg.requestId === 'string' && typeof msg.name === 'string' && typeof msg.newName === 'string') {
+        const reqId = msg.requestId;
+        const reply = (ok: boolean) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:presetMutationResult', requestId: reqId, ok },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (onRenamePreset) {
+          void onRenamePreset(msg.name, msg.newName).then(reply, () => reply(false));
+        } else {
+          reply(false);
+        }
+      } else if (msg.type === 'tavern:regexReplace' && typeof msg.requestId === 'string' && typeof msg.scope === 'string' && Array.isArray(msg.regexes)) {
+        const reqId = msg.requestId;
+        const scope = msg.scope === 'global' || msg.scope === 'preset' || msg.scope === 'character' ? msg.scope : 'global';
+        const reply = (ok: boolean) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:presetMutationResult', requestId: reqId, ok },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (onReplaceRegexes) {
+          void onReplaceRegexes(scope, msg.regexes as Record<string, unknown>[], typeof msg.targetName === 'string' ? msg.targetName : undefined).then(reply, () => reply(false));
+        } else {
+          reply(false);
+        }
       } else if (msg.type === 'tavern:mutateMessages' && typeof msg.requestId === 'string') {
         const requestId = msg.requestId;
         const ops = normalizeSandboxMessageOps(msg.ops);
@@ -235,7 +354,7 @@ export function MvuZodRuntimeHost({
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onGetPreset, onReplacePreset, onLoadPreset, onDeletePreset, onRenamePreset, onReplaceRegexes, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
 
   // Only abort in-flight prepareGeneration calls when the host actually unmounts,
   // never when callback props re-bind during a turn or stat update.
@@ -309,6 +428,12 @@ export function MvuZodRuntimeHost({
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       regexScripts,
+      presetNames: frontend.presetNames,
+      activePresetName: frontend.activePresetName,
+      activePresetData: frontend.activePresetData,
+      globalRegexes: frontend.globalRegexes,
+      presetRegexes: frontend.presetRegexes,
+      charRegexes: frontend.charRegexes,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scriptsSignature, widgetId, userName]);

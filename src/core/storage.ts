@@ -12,6 +12,7 @@ import {
   type SessionRuntime,
   type SessionSnapshot,
   type TavernConfig,
+  type TavernHelperScript,
 } from './types.js';
 
 export function resolveDataDir(override?: string): string {
@@ -157,6 +158,18 @@ export class TavernStorage {
 
   saveGlobalRegexScripts(scripts: RegexScript[]): void {
     const filePath = this.subPath('global-regex.json');
+    writeJsonAtomic(filePath, scripts);
+    this.invalidateCache(filePath);
+  }
+
+  // --- Global TavernHelper Scripts ---
+  getGlobalHelperScripts(): TavernHelperScript[] {
+    const scripts = this.readJsonCached<TavernHelperScript[]>(this.subPath('global-helper-scripts.json'));
+    return Array.isArray(scripts) ? scripts : [];
+  }
+
+  saveGlobalHelperScripts(scripts: TavernHelperScript[]): void {
+    const filePath = this.subPath('global-helper-scripts.json');
     writeJsonAtomic(filePath, scripts);
     this.invalidateCache(filePath);
   }
