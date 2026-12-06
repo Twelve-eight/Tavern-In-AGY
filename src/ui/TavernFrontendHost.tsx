@@ -21,7 +21,7 @@ export interface FrontendHtmlTemplate {
   html: string;
 }
 
-export type HelperScriptItem = TavernHelperScript;
+export type HelperScriptItem = TavernHelperScript & { omittedContent?: boolean };
 
 export interface CardFrontendPayload {
   cardId: string;
@@ -230,6 +230,12 @@ export function TavernFrontendHost({
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       regexScripts,
+      presetNames: frontend.presetNames,
+      activePresetName: frontend.activePresetName,
+      activePresetData: frontend.activePresetData,
+      globalRegexes: frontend.globalRegexes,
+      presetRegexes: frontend.presetRegexes,
+      charRegexes: frontend.charRegexes,
     });
     // Intentionally depend on primitive cardId/cardName rather than the whole frontend object so
     // live worldbook updates flow via postMessage('tavern:worldbookSync') without reloading the iframe.

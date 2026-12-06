@@ -187,6 +187,23 @@ function numOr(val: unknown, def: number): number {
   return Number.isFinite(n) ? n : def;
 }
 
+function namesBehaviorToPrefix(val: unknown): string {
+  if (typeof val === 'string' && ['none', 'default', 'completion', 'content'].includes(val)) return val;
+  const n = Number(val);
+  if (n === 0) return 'default';
+  if (n === 1) return 'completion';
+  if (n === 2) return 'content';
+  return 'none';
+}
+
+function prefixToNamesBehavior(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (val === 'default') return 0;
+  if (val === 'completion') return 1;
+  if (val === 'content') return 2;
+  return -1;
+}
+
 export function defaultTavernPresetSettings(meta: Record<string, unknown> = {}): TavernPresetSettings {
   return {
     max_context: numOr(meta.openai_max_context ?? meta.max_context, 200000),
@@ -208,12 +225,37 @@ export function defaultTavernPresetSettings(meta: Record<string, unknown> = {}):
     request_images: Boolean(meta.request_images ?? false),
     enable_function_calling: Boolean(meta.function_calling ?? meta.enable_function_calling ?? false),
     enable_web_search: Boolean(meta.enable_web_search ?? false),
-    allow_sending_images: String(meta.allow_sending_images ?? (meta.image_inlining ? (meta.inline_image_quality ?? 'auto') : 'disabled')),
+    allow_sending_images: String(
+      meta.allow_sending_images ?? (meta.image_inlining ? (meta.inline_image_quality ?? 'auto') : 'disabled'),
+    ),
     allow_sending_videos: Boolean(meta.video_inlining ?? meta.allow_sending_videos ?? false),
-    character_name_prefix: String(meta.character_name_prefix ?? 'none'),
+    character_name_prefix: namesBehaviorToPrefix(meta.character_name_prefix ?? meta.names_behavior),
     wrap_user_messages_in_quotes: Boolean(meta.wrap_in_quotes ?? meta.wrap_user_messages_in_quotes ?? false),
   };
 }
+
+export const DEFAULT_TAVERN_PRESET: TavernPreset = {
+  settings: defaultTavernPresetSettings({}),
+  prompts: [
+    { id: 'main', name: 'Main Prompt', enabled: true, role: 'system', content: '' },
+    { id: 'worldInfoBefore', name: 'World Info (before)', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'personaDescription', name: 'Persona Description', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'charDescription', name: 'Char Description', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'charPersonality', name: 'Char Personality', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'scenario', name: 'Scenario', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'enhanceDefinitions', name: 'Enhance Definitions', enabled: false, role: 'system', content: '' },
+    { id: 'nsfw', name: 'Auxiliary Prompt', enabled: true, role: 'system', content: '' },
+    { id: 'worldInfoAfter', name: 'World Info (after)', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'dialogueExamples', name: 'Chat Examples', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'chatHistory', name: 'Chat History', enabled: true, role: 'system', position: { type: 'relative' } },
+    { id: 'jailbreak', name: 'Post-History Instructions', enabled: true, role: 'system', content: '' },
+  ],
+  prompts_unused: [],
+  extensions: {
+    regex_scripts: [],
+    tavern_helper: { scripts: [], variables: {} },
+  },
+};
 
 export function toTavernPresetPrompt(item: PresetPromptItem): TavernPresetPrompt {
   const isPlaceholder = item.marker || PLACEHOLDER_PROMPT_IDS.has(item.identifier);
@@ -237,12 +279,16 @@ export function toTavernPresetPrompt(item: PresetPromptItem): TavernPresetPrompt
   if (!isPlaceholder) {
     out.content = item.content ?? '';
   }
+  if (item.extra && typeof item.extra === 'object' && Object.keys(item.extra).length > 0) {
+    out.extra = { ...item.extra };
+  }
   return out;
 }
 
 export function fromTavernPresetPrompt(
   raw: Partial<TavernPresetPrompt> & Record<string, unknown>,
   fallback?: PresetPromptItem,
+  unused?: boolean,
 ): PresetPromptItem {
   const id = String(raw.id ?? raw.identifier ?? fallback?.identifier ?? `prompt-${Math.random().toString(36).slice(2, 8)}`);
   const isPlaceholder = Boolean(raw.marker) || PLACEHOLDER_PROMPT_IDS.has(id);
@@ -274,27 +320,60 @@ export function fromTavernPresetPrompt(
     if (typeof raw.injection_order === 'number') injectionOrder = raw.injection_order;
   }
 
+  const rawExtra = raw.extra && typeof raw.extra === 'object' && !Array.isArray(raw.extra)
+    ? { ...(raw.extra as Record<string, unknown>) }
+    : fallback?.extra
+      ? { ...fallback.extra }
+      : undefined;
+  const resolvedUnused = unused !== undefined ? unused : fallback?.unused;
+
   return {
     identifier: id,
     name: String(raw.name ?? fallback?.name ?? id),
     role,
     content,
-    enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : (fallback?.enabled ?? true),
+    enabled: resolvedUnused ? false : raw.enabled !== undefined ? Boolean(raw.enabled) : (fallback?.enabled ?? true),
     marker: isPlaceholder,
     injectionPosition,
     injectionDepth,
     injectionOrder,
     isSectionHeader: !isPlaceholder && content.trim().length === 0,
     forbidOverrides: raw.forbid_overrides !== undefined ? Boolean(raw.forbid_overrides) : fallback?.forbidOverrides,
+    ...(resolvedUnused ? { unused: true } : {}),
+    ...(rawExtra && Object.keys(rawExtra).length > 0 ? { extra: rawExtra } : {}),
   };
 }
 
 export function toTavernPreset(preset: Preset, opts?: { includeHelperScriptContents?: boolean }): TavernPreset {
+  const activePrompts: TavernPresetPrompt[] = [];
+  const unusedPrompts: TavernPresetPrompt[] = [];
+  for (const item of preset.prompts) {
+    if (item.unused) unusedPrompts.push(toTavernPresetPrompt(item));
+    else activePrompts.push(toTavernPresetPrompt(item));
+  }
+
+  const customExt: Record<string, unknown> = {};
+  let storedThVars: Record<string, unknown> = {};
+  if (preset.extensions && typeof preset.extensions === 'object') {
+    for (const [k, v] of Object.entries(preset.extensions)) {
+      if (k === 'regex_scripts') continue;
+      if (k === 'tavern_helper' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const thObj = v as Record<string, unknown>;
+        if (thObj.variables && typeof thObj.variables === 'object' && !Array.isArray(thObj.variables)) {
+          storedThVars = { ...(thObj.variables as Record<string, unknown>) };
+        }
+        continue;
+      }
+      customExt[k] = v;
+    }
+  }
+
   return {
     settings: defaultTavernPresetSettings(preset.samplingMeta),
-    prompts: preset.prompts.map(toTavernPresetPrompt),
-    prompts_unused: [],
+    prompts: activePrompts,
+    prompts_unused: unusedPrompts,
     extensions: {
+      ...customExt,
       regex_scripts: (preset.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)),
       tavern_helper: {
         scripts: (preset.tavernHelperScripts ?? []).map((s) => ({
@@ -303,9 +382,11 @@ export function toTavernPreset(preset: Preset, opts?: { includeHelperScriptConte
           name: s.name,
           enabled: s.enabled,
           content: opts?.includeHelperScriptContents ? s.content : '',
+          ...(s.info !== undefined ? { info: s.info } : {}),
+          ...(s.data !== undefined ? { data: s.data } : {}),
           ...(s.button ? { button: s.button } : {}),
         })),
-        variables: {},
+        variables: storedThVars,
       },
     },
   };
@@ -332,6 +413,22 @@ export function fromTavernPreset(
 
   let prompts: PresetPromptItem[] = base?.prompts ? [...base.prompts] : [];
   if (rawPrompts) {
+    const usedIds = new Set<string>();
+    const allocateUniqueId = (item: Record<string, unknown>, baseKey: string): string => {
+      if (!baseKey) return `prompt-${Math.random().toString(36).slice(2, 8)}`;
+      if (!usedIds.has(baseKey)) {
+        usedIds.add(baseKey);
+        return baseKey;
+      }
+      // Deduplicate repeated normal prompt IDs while keeping system/placeholder IDs unique
+      let n = 2;
+      while (usedIds.has(`${baseKey}-${n}`)) n++;
+      const dedup = `${baseKey}-${n}`;
+      usedIds.add(dedup);
+      item = { ...item, id: dedup, identifier: dedup };
+      return dedup;
+    };
+
     if (rawPromptOrder && rawPromptOrder.length > 0) {
       const targetOrder =
         rawPromptOrder.find((po) => po.character_id === 100001 && Array.isArray(po.order)) ??
@@ -349,48 +446,111 @@ export function fromTavernPreset(
       for (const entry of orderEntries) {
         const key = String(entry.identifier ?? '');
         const item = byId.get(key);
-        if (!item) continue;
+        if (!item || seen.has(key)) continue;
         seen.add(key);
-        ordered.push(fromTavernPresetPrompt({ ...item, enabled: Boolean(entry.enabled) }, existingPromptMap.get(key)));
+        usedIds.add(key);
+        ordered.push(fromTavernPresetPrompt({ ...item, enabled: Boolean(entry.enabled) }, existingPromptMap.get(key), false));
       }
       for (const item of rawPrompts) {
         const key = String(item.identifier ?? item.id ?? '');
         if (!key || seen.has(key)) continue;
-        ordered.push(fromTavernPresetPrompt({ ...item, enabled: orderEntries.length > 0 ? false : (item.enabled !== undefined ? Boolean(item.enabled) : undefined) }, existingPromptMap.get(key)));
+        seen.add(key);
+        usedIds.add(key);
+        const isUnused = orderEntries.length > 0;
+        ordered.push(
+          fromTavernPresetPrompt(
+            { ...item, enabled: isUnused ? false : (item.enabled !== undefined ? Boolean(item.enabled) : undefined) },
+            existingPromptMap.get(key),
+            isUnused,
+          ),
+        );
       }
       prompts = ordered;
     } else {
-      const seen = new Set<string>();
       const mapped: PresetPromptItem[] = [];
       for (const item of rawPrompts) {
-        const key = String(item.id ?? item.identifier ?? '');
-        if (key) seen.add(key);
-        mapped.push(fromTavernPresetPrompt(item, existingPromptMap.get(key)));
+        const rawKey = String(item.id ?? item.identifier ?? '');
+        const isSysOrPh = SYSTEM_PROMPT_IDS.has(rawKey) || PLACEHOLDER_PROMPT_IDS.has(rawKey);
+        if (isSysOrPh && usedIds.has(rawKey)) continue;
+        const uniqueKey = allocateUniqueId(item, rawKey);
+        mapped.push(
+          fromTavernPresetPrompt(
+            uniqueKey !== rawKey ? { ...item, id: uniqueKey, identifier: uniqueKey } : item,
+            existingPromptMap.get(rawKey),
+            false,
+          ),
+        );
       }
       for (const item of rawUnused) {
-        const key = String(item.id ?? item.identifier ?? '');
-        if (key && seen.has(key)) continue;
-        mapped.push(fromTavernPresetPrompt({ ...item, enabled: false }, existingPromptMap.get(key)));
+        const rawKey = String(item.id ?? item.identifier ?? '');
+        if (rawKey && usedIds.has(rawKey)) continue;
+        const uniqueKey = allocateUniqueId(item, rawKey);
+        mapped.push(
+          fromTavernPresetPrompt(
+            uniqueKey !== rawKey ? { ...item, id: uniqueKey, identifier: uniqueKey, enabled: false } : { ...item, enabled: false },
+            existingPromptMap.get(rawKey),
+            true,
+          ),
+        );
       }
       prompts = mapped;
     }
   }
 
-  // Regex scripts
+  // Regex scripts & arbitrary extensions preservation
   let regexScripts: RegexScript[] = base?.regexScripts ? [...base.regexScripts] : [];
+  let tavernHelperScripts: TavernHelperScript[] | undefined = base?.tavernHelperScripts;
+  const nextExtensions: Record<string, unknown> = { ...(base?.extensions ?? {}) };
+
   const ext = raw.extensions as Record<string, unknown> | undefined;
-  if (ext && Array.isArray(ext.regex_scripts)) {
-    regexScripts = (ext.regex_scripts as Array<Record<string, unknown>>).map((r) => {
-      const id = typeof r.id === 'string' ? r.id : undefined;
-      return fromTavernRegex(r, id ? existingRegexMap.get(id) : undefined);
-    });
+  if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
+    if (Array.isArray(ext.regex_scripts)) {
+      regexScripts = (ext.regex_scripts as Array<Record<string, unknown>>).map((r) => {
+        const id = typeof r.id === 'string' ? r.id : undefined;
+        return fromTavernRegex(r, id ? existingRegexMap.get(id) : undefined);
+      });
+    }
+    for (const [k, v] of Object.entries(ext)) {
+      if (k === 'regex_scripts') continue;
+      if (k === 'tavern_helper' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const thObj = v as Record<string, unknown>;
+        if (thObj.variables && typeof thObj.variables === 'object' && !Array.isArray(thObj.variables)) {
+          nextExtensions.tavern_helper = { variables: { ...(thObj.variables as Record<string, unknown>) } };
+        }
+        // Preserve helper scripts on newly created presets or when script contents are explicitly provided
+        if (Array.isArray(thObj.scripts) && thObj.scripts.length > 0) {
+          const hasAnyContent = (thObj.scripts as Array<Record<string, unknown>>).some(
+            (sc) => typeof sc?.content === 'string' && sc.content.length > 0,
+          );
+          if (!base?.tavernHelperScripts || hasAnyContent) {
+            try {
+              tavernHelperScripts = parseHelperScriptImportJson(thObj.scripts, opts?.name ?? base?.name ?? 'Preset Script');
+            } catch {
+              // ignore invalid empty script stubs
+            }
+          }
+        }
+        continue;
+      }
+      nextExtensions[k] = v;
+    }
   }
 
-  // Sampling settings
+  // Full sampling & generation settings round-trip (all 23 TavernPresetSettings fields)
   const samplingMeta: Record<string, unknown> = { ...(base?.samplingMeta ?? {}) };
   const s = (raw.settings && typeof raw.settings === 'object' ? raw.settings : raw) as Record<string, unknown>;
   const mapNum = (fromKey: string, toKey: string) => {
     if (typeof s[fromKey] === 'number' && Number.isFinite(s[fromKey] as number)) {
+      samplingMeta[toKey] = s[fromKey];
+    }
+  };
+  const mapBool = (fromKey: string, toKey: string) => {
+    if (typeof s[fromKey] === 'boolean') {
+      samplingMeta[toKey] = s[fromKey];
+    }
+  };
+  const mapStr = (fromKey: string, toKey: string) => {
+    if (typeof s[fromKey] === 'string') {
       samplingMeta[toKey] = s[fromKey];
     }
   };
@@ -415,14 +575,52 @@ export function fromTavernPreset(
   mapNum('max_completion_tokens', 'openai_max_tokens');
   mapNum('openai_max_tokens', 'openai_max_tokens');
   mapNum('seed', 'seed');
+  mapNum('reply_count', 'n');
+  mapNum('n', 'n');
+  mapBool('should_stream', 'stream_openai');
+  mapBool('stream_openai', 'stream_openai');
+  mapBool('squash_system_messages', 'squash_system_messages');
+  mapStr('reasoning_effort', 'reasoning_effort');
+  mapBool('request_thoughts', 'show_thoughts');
+  mapBool('show_thoughts', 'show_thoughts');
+  mapBool('request_images', 'request_images');
+  mapBool('enable_function_calling', 'function_calling');
+  mapBool('function_calling', 'function_calling');
+  mapBool('enable_web_search', 'enable_web_search');
+  mapBool('allow_sending_videos', 'video_inlining');
+  mapBool('video_inlining', 'video_inlining');
+  mapBool('wrap_user_messages_in_quotes', 'wrap_in_quotes');
+  mapBool('wrap_in_quotes', 'wrap_in_quotes');
+
+  if (typeof s.allow_sending_images === 'string') {
+    samplingMeta.allow_sending_images = s.allow_sending_images;
+    samplingMeta.image_inlining = s.allow_sending_images !== 'disabled';
+    if (s.allow_sending_images !== 'disabled') {
+      samplingMeta.inline_image_quality = s.allow_sending_images;
+    }
+  } else if (typeof s.image_inlining === 'boolean') {
+    samplingMeta.image_inlining = s.image_inlining;
+    if (typeof s.inline_image_quality === 'string') {
+      samplingMeta.inline_image_quality = s.inline_image_quality;
+    }
+  }
+
+  if (s.character_name_prefix !== undefined) {
+    samplingMeta.character_name_prefix = namesBehaviorToPrefix(s.character_name_prefix);
+    samplingMeta.names_behavior = prefixToNamesBehavior(s.character_name_prefix);
+  } else if (s.names_behavior !== undefined) {
+    samplingMeta.names_behavior = prefixToNamesBehavior(s.names_behavior);
+    samplingMeta.character_name_prefix = namesBehaviorToPrefix(s.names_behavior);
+  }
 
   return {
     id: opts?.id ?? base?.id ?? `preset-${Date.now()}`,
     name: opts?.name ?? base?.name ?? 'Imported Preset',
     prompts,
     regexScripts,
+    ...(Object.keys(nextExtensions).length > 0 ? { extensions: nextExtensions } : {}),
     resourceOrigins: base?.resourceOrigins,
-    tavernHelperScripts: base?.tavernHelperScripts,
+    tavernHelperScripts,
     samplingMeta,
     importedAt: base?.importedAt ?? new Date().toISOString(),
   };
@@ -494,11 +692,17 @@ export function parseHelperScriptImportJson(
       if (!content && !payload.name) continue;
       const id = [payload.id, rec.id].find((v): v is string => typeof v === 'string' && !!v.trim());
       const rawButton = payload.button as Record<string, unknown> | undefined;
+      const info = typeof payload.info === 'string' ? payload.info : undefined;
+      const dataObj = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+        ? (payload.data as Record<string, unknown>)
+        : undefined;
       out.push({
         id: id ?? `global-script-${Date.now()}-${idx}`,
         name: String(payload.name ?? fallbackName),
         content,
         enabled: itemEnabled,
+        ...(info !== undefined ? { info } : {}),
+        ...(dataObj ? { data: dataObj } : {}),
         ...(rawButton && typeof rawButton === 'object'
           ? {
               button: {

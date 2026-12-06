@@ -1,3 +1,8 @@
+/**
+ * SillyTavern-compatible Popup / callGenericPopup implementation for TavernInAGY.
+ * Handles cross-realm DOM nodes / jQuery collections passed from sandbox iframes.
+ */
+
 export const POPUP_TYPE = {
   TEXT: 1,
   CONFIRM: 2,
@@ -10,20 +15,60 @@ export const POPUP_RESULT = {
   AFFIRMATIVE: 1,
   NEGATIVE: 0,
   CANCELLED: null,
+  CUSTOM1: 1001,
+  CUSTOM2: 1002,
+  CUSTOM3: 1003,
+  CUSTOM4: 1004,
+  CUSTOM5: 1005,
+  CUSTOM6: 1006,
+  CUSTOM7: 1007,
+  CUSTOM8: 1008,
+  CUSTOM9: 1009,
 } as const;
+
+export interface PopupCustomButton {
+  text: string;
+  classes?: string[];
+  action?: () => void;
+  appendAtEnd?: boolean;
+  result?: number;
+}
+
+export interface PopupCustomInput {
+  id: string;
+  label: string;
+  tooltip?: string;
+  defaultState?: boolean;
+}
 
 export interface GenericPopupOptions {
   okButton?: string | boolean;
   cancelButton?: string | boolean;
-  wide?: boolean;
-  large?: boolean;
-  wider?: boolean;
   rows?: number;
-  allowVerticalScrolling?: boolean;
+  wide?: boolean;
+  wider?: boolean;
+  large?: boolean;
+  transparent?: boolean;
   allowHorizontalScrolling?: boolean;
+  allowVerticalScrolling?: boolean;
   defaultResult?: number | null;
+  leftAlign?: boolean;
+  allowEscapeClose?: boolean;
+  customButtons?: Array<string | PopupCustomButton>;
+  customInputs?: PopupCustomInput[];
+  onOpen?: (popup: Popup) => void | Promise<void>;
   onClosing?: (popup: Popup) => boolean | Promise<boolean>;
   onClose?: (popup: Popup) => void | Promise<void>;
+}
+
+/** Cross-realm safe DOM Node check (works for nodes created inside child iframes). */
+export function isCrossRealmNode(value: unknown): value is Node {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      typeof (value as { nodeType?: unknown }).nodeType === 'number' &&
+      typeof (value as { nodeName?: unknown }).nodeName === 'string',
+  );
 }
 
 function appendContent(container: HTMLElement, content: unknown): void {
@@ -32,16 +77,22 @@ function appendContent(container: HTMLElement, content: unknown): void {
     container.innerHTML = content;
     return;
   }
-  if (content instanceof Node) {
+  if (isCrossRealmNode(content)) {
     container.appendChild(content);
     return;
   }
-  // jQuery-like wrapper
+  // jQuery-like wrapper or NodeList / array of nodes (cross-realm safe)
   const maybeJq = content as { [key: number]: unknown; length?: number };
   if (typeof maybeJq === 'object' && typeof maybeJq.length === 'number') {
     for (let i = 0; i < maybeJq.length; i++) {
       const node = maybeJq[i];
-      if (node instanceof Node) container.appendChild(node);
+      if (isCrossRealmNode(node)) {
+        container.appendChild(node);
+      } else if (typeof node === 'string') {
+        const span = container.ownerDocument.createElement('span');
+        span.innerHTML = node;
+        container.appendChild(span);
+      }
     }
     return;
   }
@@ -49,14 +100,45 @@ function appendContent(container: HTMLElement, content: unknown): void {
 }
 
 export class Popup {
-  content: unknown;
+  content: HTMLElement | null = null;
+  rawContent: unknown;
   type: number;
   inputValue: string;
   options: GenericPopupOptions;
   result: unknown = null;
   value: unknown = null;
   dlg: HTMLDivElement | null = null;
+  body: HTMLDivElement | null = null;
+  inputResults = new Map<string, boolean>();
+  private mainInputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
   private resolver: ((value: unknown) => void) | null = null;
+  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private closed = false;
+
+  static util = {
+    isPopupOpen(): boolean {
+      if (typeof document === 'undefined') return false;
+      return document.querySelectorAll('.st-compat-popup-overlay').length > 0;
+    },
+  };
+
+  static show = {
+    text(header: string, text: string, options: GenericPopupOptions = {}): Promise<unknown> {
+      const html = header ? `<h3>${header}</h3><div>${text}</div>` : text;
+      return callGenericPopup(html, POPUP_TYPE.TEXT, '', options);
+    },
+    confirm(header: string, text: string, options: GenericPopupOptions = {}): Promise<unknown> {
+      const html = header ? `<h3>${header}</h3><div>${text}</div>` : text;
+      return callGenericPopup(html, POPUP_TYPE.CONFIRM, '', options);
+    },
+    input(header: string, text: string, defaultValue = '', options: GenericPopupOptions = {}): Promise<unknown> {
+      const html = header ? `<h3>${header}</h3><div>${text}</div>` : text;
+      return callGenericPopup(html, POPUP_TYPE.INPUT, defaultValue, options);
+    },
+    display(content: unknown, options: GenericPopupOptions = {}): Promise<unknown> {
+      return callGenericPopup(content, POPUP_TYPE.DISPLAY, '', options);
+    },
+  };
 
   constructor(
     content: unknown,
@@ -64,15 +146,219 @@ export class Popup {
     inputValue = '',
     options: GenericPopupOptions = {},
   ) {
-    this.content = content;
+    this.rawContent = content;
     this.type = type;
     this.inputValue = inputValue ?? '';
     this.options = options ?? {};
+    if (typeof document !== 'undefined') {
+      this.buildDom();
+    }
+  }
+
+  private buildDom(): void {
+    const overlay = document.createElement('div');
+    overlay.className = 'st-compat-popup-overlay';
+    overlay.style.cssText =
+      'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.62);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;';
+
+    const dialog = document.createElement('div');
+    dialog.className = 'popup st-compat-popup';
+    const maxW = this.options.wider ? '94vw' : this.options.wide || this.options.large ? '84vw' : '560px';
+    const maxH = this.options.large ? '90vh' : '82vh';
+    dialog.style.cssText = [
+      'position:relative',
+      `width:min(${maxW}, 100%)`,
+      `max-height:${maxH}`,
+      'display:flex',
+      'flex-direction:column',
+      'gap:12px',
+      'padding:16px',
+      'border-radius:10px',
+      this.options.transparent
+        ? 'background:transparent;border:none;box-shadow:none'
+        : 'background:var(--bg-card,#1b1b22);color:var(--text,#e6e6ec);border:1px solid var(--border,#353545);box-shadow:0 16px 48px rgba(0,0,0,0.55)',
+      'box-sizing:border-box',
+      'font-size:13px',
+      'line-height:1.5',
+      this.options.leftAlign ? 'text-align:left' : '',
+    ].join(';');
+
+    const closeX = document.createElement('button');
+    closeX.type = 'button';
+    closeX.className = 'popup-button-close';
+    closeX.textContent = '×';
+    closeX.title = '关闭';
+    closeX.style.cssText =
+      'position:absolute;top:8px;right:10px;background:transparent;border:none;color:var(--text,#d4d4dc);font-size:18px;line-height:1;cursor:pointer;padding:2px 6px;opacity:0.75;';
+    closeX.onclick = () => {
+      void this.complete(POPUP_RESULT.CANCELLED);
+    };
+    dialog.appendChild(closeX);
+
+    const body = document.createElement('div');
+    body.className = 'popup-body';
+    body.style.cssText = [
+      'flex:1',
+      'min-height:0',
+      this.options.allowVerticalScrolling === false ? 'overflow-y:hidden' : 'overflow-y:auto',
+      this.options.allowHorizontalScrolling ? 'overflow-x:auto' : 'overflow-x:hidden',
+      'word-break:break-word',
+      'padding-right:16px',
+    ].join(';');
+
+    const contentWrap = document.createElement('div');
+    contentWrap.className = 'popup-content';
+    appendContent(contentWrap, this.rawContent);
+    body.appendChild(contentWrap);
+
+    if (this.type === POPUP_TYPE.INPUT) {
+      const rows = this.options.rows ?? 1;
+      const inputEl =
+        rows > 1 ? document.createElement('textarea') : document.createElement('input');
+      if (inputEl instanceof HTMLTextAreaElement) {
+        inputEl.rows = rows;
+      } else {
+        inputEl.type = 'text';
+      }
+      inputEl.className = 'popup-input text_pole';
+      inputEl.value = this.inputValue;
+      inputEl.style.cssText =
+        'width:100%;margin-top:10px;padding:8px 10px;border-radius:6px;border:1px solid var(--border,#3c3c4f);background:var(--bg,#121218);color:var(--text,#ececf2);box-sizing:border-box;font-family:inherit;font-size:13px;';
+      this.mainInputEl = inputEl;
+      body.appendChild(inputEl);
+    }
+
+    if (Array.isArray(this.options.customInputs) && this.options.customInputs.length > 0) {
+      const inputsBox = document.createElement('div');
+      inputsBox.className = 'popup-inputs';
+      inputsBox.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:10px;';
+      for (const ci of this.options.customInputs) {
+        const label = document.createElement('label');
+        label.style.cssText = 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;';
+        if (ci.tooltip) label.title = ci.tooltip;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.id = ci.id;
+        cb.checked = Boolean(ci.defaultState);
+        this.inputResults.set(ci.id, cb.checked);
+        cb.onchange = () => {
+          this.inputResults.set(ci.id, cb.checked);
+        };
+        const span = document.createElement('span');
+        span.textContent = ci.label;
+        label.appendChild(cb);
+        label.appendChild(span);
+        inputsBox.appendChild(label);
+      }
+      body.appendChild(inputsBox);
+    }
+
+    dialog.appendChild(body);
+
+    const footer = document.createElement('div');
+    footer.className = 'popup-controls';
+    footer.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding-top:4px;';
+
+    const isDisplay = this.type === POPUP_TYPE.DISPLAY;
+    const showOk = isDisplay
+      ? Boolean(this.options.okButton)
+      : this.options.okButton !== false;
+    const showCancel = isDisplay
+      ? Boolean(this.options.cancelButton)
+      : this.type === POPUP_TYPE.CONFIRM || this.type === POPUP_TYPE.INPUT || Boolean(this.options.cancelButton);
+
+    const okLabel = typeof this.options.okButton === 'string' ? this.options.okButton : '确定';
+    const cancelLabel = typeof this.options.cancelButton === 'string' ? this.options.cancelButton : '取消';
+
+    const customButtons = (this.options.customButtons ?? []).map((entry, idx): PopupCustomButton => {
+      if (typeof entry === 'string') {
+        return { text: entry, result: POPUP_RESULT.CUSTOM1 + idx };
+      }
+      return {
+        ...entry,
+        result: entry.result !== undefined ? entry.result : POPUP_RESULT.CUSTOM1 + idx,
+      };
+    });
+
+    const makeCustomBtnEl = (btn: PopupCustomButton): HTMLButtonElement => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = ['menu_button', 'popup-button-custom', ...(btn.classes ?? [])].join(' ');
+      el.textContent = btn.text;
+      el.style.cssText =
+        'padding:6px 12px;border-radius:6px;border:1px solid var(--border,#44445a);background:transparent;color:var(--text,#e6e6ec);cursor:pointer;font-size:12px;';
+      el.onclick = () => {
+        try {
+          btn.action?.();
+        } catch {
+          // ignore custom button handler errors
+        }
+        void this.complete(btn.result ?? POPUP_RESULT.CUSTOM1);
+      };
+      return el;
+    };
+
+    for (const btn of customButtons.filter((b) => !b.appendAtEnd)) {
+      footer.appendChild(makeCustomBtnEl(btn));
+    }
+
+    if (showCancel) {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'popup-button-cancel menu_button';
+      cancelBtn.textContent = cancelLabel;
+      cancelBtn.style.cssText =
+        'padding:6px 14px;border-radius:6px;border:1px solid var(--border,#44445a);background:transparent;color:var(--text,#d4d4dc);cursor:pointer;font-size:12px;';
+      cancelBtn.onclick = () => {
+        void this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? false : POPUP_RESULT.NEGATIVE);
+      };
+      footer.appendChild(cancelBtn);
+    }
+
+    if (showOk) {
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'popup-button-ok menu_button';
+      okBtn.textContent = okLabel;
+      okBtn.style.cssText =
+        'padding:6px 14px;border-radius:6px;border:1px solid var(--accent,#6c8cff);background:var(--accent,#5b7cfa);color:#fff;cursor:pointer;font-size:12px;font-weight:500;';
+      okBtn.onclick = () => {
+        const val = this.type === POPUP_TYPE.INPUT ? (this.mainInputEl?.value ?? '') : POPUP_RESULT.AFFIRMATIVE;
+        void this.complete(POPUP_RESULT.AFFIRMATIVE, val);
+      };
+      footer.appendChild(okBtn);
+    }
+
+    for (const btn of customButtons.filter((b) => b.appendAtEnd)) {
+      footer.appendChild(makeCustomBtnEl(btn));
+    }
+
+    if (footer.childElementCount > 0) {
+      dialog.appendChild(footer);
+    }
+
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay && this.options.allowEscapeClose !== false) {
+        void this.complete(POPUP_RESULT.CANCELLED);
+      }
+    });
+
+    overlay.appendChild(dialog);
+    this.dlg = overlay;
+    this.body = body;
+    this.content = contentWrap;
   }
 
   async complete(result: number | null, value?: unknown): Promise<void> {
+    if (this.closed) return;
     this.result = result;
-    this.value = value !== undefined ? value : result;
+    if (value !== undefined) {
+      this.value = value;
+    } else if (this.type === POPUP_TYPE.INPUT && result === POPUP_RESULT.AFFIRMATIVE) {
+      this.value = this.mainInputEl?.value ?? '';
+    } else {
+      this.value = result;
+    }
     if (typeof this.options.onClosing === 'function') {
       try {
         const allow = await this.options.onClosing(this);
@@ -80,6 +366,11 @@ export class Popup {
       } catch {
         // ignore callback errors
       }
+    }
+    this.closed = true;
+    if (this.keydownHandler) {
+      document.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
     }
     if (this.dlg) {
       this.dlg.remove();
@@ -94,11 +385,12 @@ export class Popup {
     }
     const resolve = this.resolver;
     this.resolver = null;
-    resolve?.(this.value);
+    if (resolve) resolve(this.value);
   }
 
   completeAffirmative(): Promise<void> {
-    return this.complete(POPUP_RESULT.AFFIRMATIVE, this.type === POPUP_TYPE.INPUT ? this.value : POPUP_RESULT.AFFIRMATIVE);
+    const val = this.type === POPUP_TYPE.INPUT ? (this.mainInputEl?.value ?? '') : POPUP_RESULT.AFFIRMATIVE;
+    return this.complete(POPUP_RESULT.AFFIRMATIVE, val);
   }
 
   completeNegative(): Promise<void> {
@@ -106,108 +398,50 @@ export class Popup {
   }
 
   completeCancelled(): Promise<void> {
-    return this.complete(POPUP_RESULT.CANCELLED, null);
+    return this.complete(POPUP_RESULT.CANCELLED);
   }
 
   show(): Promise<unknown> {
-    if (typeof document === 'undefined' || !document.body) {
-      return Promise.resolve(this.type === POPUP_TYPE.INPUT ? this.inputValue : POPUP_RESULT.AFFIRMATIVE);
+    if (typeof document === 'undefined') {
+      if (this.type === POPUP_TYPE.INPUT) return Promise.resolve(this.inputValue);
+      return Promise.resolve(this.options.defaultResult ?? POPUP_RESULT.AFFIRMATIVE);
     }
+    if (!this.dlg) this.buildDom();
+    this.closed = false;
+
     return new Promise((resolve) => {
       this.resolver = resolve;
-      const overlay = document.createElement('div');
-      overlay.className = 'popup-overlay st-generic-popup-overlay';
-      overlay.style.cssText =
-        'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.62);display:flex;align-items:center;justify-content:center;padding:14px;';
 
-      const box = document.createElement('div');
-      box.className = 'popup st-generic-popup';
-      const maxW = this.options.wider || this.options.large ? '92vw' : this.options.wide ? '720px' : '500px';
-      box.style.cssText =
-        `background:var(--bg-card,#1b1b22);color:var(--fg,#e6e6ec);border:1px solid var(--border,#343444);` +
-        `border-radius:8px;max-width:${maxW};width:100%;max-height:86vh;display:flex;flex-direction:column;` +
-        `box-shadow:0 12px 36px rgba(0,0,0,0.45);overflow:hidden;font-size:13px;`;
-
-      const body = document.createElement('div');
-      body.className = 'popup-body';
-      body.style.cssText = 'padding:14px 16px;overflow:auto;flex:1;line-height:1.5;';
-      appendContent(body, this.content);
-      box.appendChild(body);
-
-      let inputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
-      if (this.type === POPUP_TYPE.INPUT) {
-        const rows = this.options.rows ?? 1;
-        inputEl = rows > 1 ? document.createElement('textarea') : document.createElement('input');
-        inputEl.value = this.inputValue;
-        if (inputEl instanceof HTMLTextAreaElement) inputEl.rows = rows;
-        inputEl.style.cssText =
-          'width:100%;box-sizing:border-box;margin-top:10px;padding:7px 9px;border-radius:5px;' +
-          'border:1px solid var(--border,#3c3c4e);background:var(--bg,#121218);color:var(--fg,#e6e6ec);font:inherit;';
-        body.appendChild(inputEl);
-      }
-
-      const controls = document.createElement('div');
-      controls.className = 'popup-controls';
-      controls.style.cssText =
-        'display:flex;justify-content:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--border,#2d2d3b);';
-
-      const showCancel =
-        this.options.cancelButton !== false &&
-        (this.type === POPUP_TYPE.CONFIRM || this.type === POPUP_TYPE.INPUT || Boolean(this.options.cancelButton));
-      const showOk = this.options.okButton !== false;
-
-      const finish = (res: number | null) => {
-        const val =
-          res === POPUP_RESULT.AFFIRMATIVE && this.type === POPUP_TYPE.INPUT
-            ? (inputEl?.value ?? this.inputValue)
-            : res === POPUP_RESULT.NEGATIVE && this.type === POPUP_TYPE.INPUT
-              ? false
-              : res;
-        this.value = val;
-        window.removeEventListener('keydown', onKeyDown);
-        void this.complete(res, val);
-      };
-
-      const onKeyDown = (evt: KeyboardEvent) => {
-        if (evt.key === 'Escape') {
-          evt.preventDefault();
-          finish(showCancel ? POPUP_RESULT.NEGATIVE : POPUP_RESULT.CANCELLED);
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && this.options.allowEscapeClose !== false) {
+          e.preventDefault();
+          void this.complete(POPUP_RESULT.CANCELLED);
+        } else if (
+          e.key === 'Enter' &&
+          this.type === POPUP_TYPE.INPUT &&
+          this.mainInputEl instanceof HTMLInputElement &&
+          document.activeElement === this.mainInputEl
+        ) {
+          e.preventDefault();
+          void this.complete(POPUP_RESULT.AFFIRMATIVE, this.mainInputEl.value);
         }
       };
-      window.addEventListener('keydown', onKeyDown);
+      this.keydownHandler = onKeyDown;
+      document.addEventListener('keydown', onKeyDown);
 
-      if (showCancel) {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'btn popup-button-cancel';
-        cancelBtn.textContent = typeof this.options.cancelButton === 'string' ? this.options.cancelButton : '取消';
-        cancelBtn.onclick = () => finish(POPUP_RESULT.NEGATIVE);
-        controls.appendChild(cancelBtn);
+      if (this.dlg && !this.dlg.isConnected) {
+        document.body.appendChild(this.dlg);
       }
-
-      if (showOk) {
-        const okBtn = document.createElement('button');
-        okBtn.type = 'button';
-        okBtn.className = 'btn btn-primary popup-button-ok';
-        okBtn.textContent = typeof this.options.okButton === 'string' ? this.options.okButton : '确定';
-        okBtn.onclick = () => finish(POPUP_RESULT.AFFIRMATIVE);
-        controls.appendChild(okBtn);
-      }
-
-      if (controls.childElementCount > 0) {
-        box.appendChild(controls);
-      }
-
-      overlay.addEventListener('click', (evt) => {
-        if (evt.target === overlay) {
-          finish(showCancel ? POPUP_RESULT.NEGATIVE : POPUP_RESULT.CANCELLED);
+      if (typeof this.options.onOpen === 'function') {
+        try {
+          void Promise.resolve(this.options.onOpen(this)).catch(() => {});
+        } catch {
+          // ignore callback errors
         }
-      });
-
-      overlay.appendChild(box);
-      document.body.appendChild(overlay);
-      this.dlg = overlay;
-      if (inputEl) inputEl.focus();
+      }
+      if (this.mainInputEl) {
+        setTimeout(() => this.mainInputEl?.focus(), 0);
+      }
     });
   }
 }

@@ -48,6 +48,9 @@ export interface TavernHelperScript {
   name: string;
   content: string;
   enabled: boolean;
+  info?: string;
+  data?: Record<string, unknown>;
+  source?: 'global' | 'preset' | 'card';
   button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
@@ -88,6 +91,10 @@ export interface PresetPromptItem {
   injectionOrder: number;
   isSectionHeader: boolean;
   forbidOverrides?: boolean;
+  /** True when the prompt exists in the preset library (`prompts_unused`) rather than active `prompt_order`. */
+  unused?: boolean;
+  /** Extra metadata attached by TavernHelper / community preset scripts. */
+  extra?: Record<string, unknown>;
 }
 
 export interface RegexScript {
@@ -115,6 +122,8 @@ export interface Preset {
   prompts: PresetPromptItem[];
   regexScripts: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
+  /** Preserved arbitrary preset.extensions keys (excluding regex_scripts/tavern_helper.scripts) and tavern_helper.variables. */
+  extensions?: Record<string, unknown>;
   resourceOrigins?: string[];
   samplingMeta: Record<string, unknown>;
   importedAt: string;

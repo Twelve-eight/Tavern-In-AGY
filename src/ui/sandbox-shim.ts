@@ -3,12 +3,28 @@ import { stripLiteral } from 'strip-literal';
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
 import { withHelperScriptIds } from '../core/helper-scripts';
+import { DEFAULT_TAVERN_PRESET } from '../core/tavern-helper-compat';
 import type { TavernHelperScript } from '../core/types';
 import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
+
+export function ensureHostJQuery(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const host = window as Window & { $?: unknown; jQuery?: unknown; __TAVERN_JQUERY_SOURCE__?: string };
+  host.__TAVERN_JQUERY_SOURCE__ = licensedJQuery;
+  if (typeof host.jQuery === 'function' && typeof host.$ === 'function') return;
+  try {
+    const script = document.createElement('script');
+    script.textContent = licensedJQuery;
+    document.head.appendChild(script);
+    script.remove();
+  } catch {
+    // ignore in non-DOM test environments
+  }
+}
 
 function sandboxJQueryScript(opaque: boolean): string {
   // The Node-side DOM fixture uses the lightweight shim. In a browser every
@@ -361,10 +377,19 @@ window.addEventListener('DOMContentLoaded', function(){
   return buildSandboxedSrcDoc(bodyHtml, { ...opts, liteProseMode: true });
 }
 
-type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
+type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button' | 'info'>;
+
+const sanitizedInlineScriptCache = new Map<string, string>();
 
 /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
 export function sanitizeHelperScriptForInlineStage(content: string): string {
+  const cacheKey = content.length >= 4096
+    ? `${content.length}:${content.slice(0, 64)}:${content.slice(-64)}`
+    : '';
+  if (cacheKey) {
+    const cached = sanitizedInlineScriptCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
   let result = '';
   let cursor = 0;
   if (/^[\t ]*(?:import|export)\b/m.test(content)) {
@@ -406,7 +431,12 @@ export function sanitizeHelperScriptForInlineStage(content: string): string {
       cursor = end;
     }
   }
-  return (result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
+  const finalized = (result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
+  if (cacheKey) {
+    if (sanitizedInlineScriptCache.size > 32) sanitizedInlineScriptCache.clear();
+    sanitizedInlineScriptCache.set(cacheKey, finalized);
+  }
+  return finalized;
 }
 
 function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
@@ -420,7 +450,7 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
   });
   const slotCounts = new Map<string, number>();
   for (const match of registrations) if (match) slotCounts.set(match[2], (slotCounts.get(match[2]) ?? 0) + 1);
-  const metadata = resolved.map(({ id, name, button }) => [id, { id, name, inferButtons: !button, buttons: button?.buttons ?? [] }]);
+  const metadata = resolved.map(({ id, name, button, info }) => [id, { id, name, info: info ?? '', inferButtons: !button, buttons: button?.buttons ?? [] }]);
   const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
   for (const [index, script] of resolved.entries()) {
     const match = registrations[index];
@@ -437,14 +467,17 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
 (async function(){
   const getScriptId = () => ${id};
   const getScriptName = () => ${name};
+  const getScriptInfo = (targetId) => window.__tavernGetScriptInfo(targetId ?? ${id});
+  const replaceScriptInfo = (info, targetId) => window.__tavernReplaceScriptInfo(targetId ?? ${id}, info);
   const getButtonEvent = (name) => window.__tavernGetButtonEvent(${id}, name);
-  const getScriptButtons = () => window.__tavernGetScriptButtons(${id});
-  const replaceScriptButtons = (buttons) => window.__tavernReplaceScriptButtons(${id}, buttons);
-  const appendInexistentScriptButtons = (buttons) => window.__tavernAppendInexistentScriptButtons(${id}, buttons);
-  const { eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
+  const getScriptButtons = (targetId) => window.__tavernGetScriptButtons(targetId ?? ${id});
+  const replaceScriptButtons = (arg1, arg2) => Array.isArray(arg1) ? window.__tavernReplaceScriptButtons(${id}, arg1) : window.__tavernReplaceScriptButtons(arg1 || ${id}, arg2);
+  const appendInexistentScriptButtons = (arg1, arg2) => Array.isArray(arg1) ? window.__tavernAppendInexistentScriptButtons(${id}, arg1) : window.__tavernAppendInexistentScriptButtons(arg1 || ${id}, arg2);
+  const updateScriptButtonsWith = (arg1, arg2) => typeof arg1 === 'function' ? window.__tavernUpdateScriptButtonsWith(${id}, arg1) : window.__tavernUpdateScriptButtonsWith(arg1 || ${id}, arg2);
+  const { eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast, eventClearEvent, eventClearAll, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
   const TavernHelper = Object.assign(Object.create(window.TavernHelper), {
-    getScriptId, getScriptName, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons,
-    eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast,
+    getScriptId, getScriptName, getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, updateScriptButtonsWith,
+    eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast, eventClearEvent, eventClearAll,
   });
   try {
 ${sanitizeHelperScriptForInlineStage(content)}
@@ -557,6 +590,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const bridgeScript = sandboxJQueryScript(Boolean(opts.liteProseMode)) + `<script>
 (function(){
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
+  const HOST_PARENT = window.parent;
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
   const INITIAL_SCOPED_VARS = ${safeJsonForInlineScript(opts.scopedVariables ?? {})};
   const CHAR = ${safeJsonForInlineScript(opts.charName || 'Character')};
@@ -587,18 +621,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   )};
   const CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
   const CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
-  const REGEX_SCRIPTS = ${safeJsonForInlineScript(
+  let REGEX_SCRIPTS = ${safeJsonForInlineScript(
     (opts.regexScripts ?? []).map((r) => ({
       findRegex: r.findRegex,
       replaceString: r.replaceString,
       disabled: Boolean(r.disabled),
       placement: Array.isArray(r.placement) ? r.placement : [],
+      strictPlacement: Boolean((r as { strictPlacement?: boolean }).strictPlacement),
       trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
-          markdownOnly: Boolean(r.markdownOnly),
-          promptOnly: Boolean(r.promptOnly),
-          minDepth: typeof r.minDepth === 'number' ? r.minDepth : null,
-          maxDepth: typeof r.maxDepth === 'number' ? r.maxDepth : null,
-        })),
+      markdownOnly: Boolean(r.markdownOnly),
+      promptOnly: Boolean(r.promptOnly),
+      minDepth: typeof r.minDepth === 'number' ? r.minDepth : null,
+      maxDepth: typeof r.maxDepth === 'number' ? r.maxDepth : null,
+      substituteRegex: typeof (r as { substituteRegex?: number }).substituteRegex === 'number' ? (r as { substituteRegex?: number }).substituteRegex : 0,
+    })),
   )};
   const WORLDBOOK_CACHE = new Map();
   const PENDING_WB_REQS = new Map();
@@ -770,10 +806,42 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   if (!window.toastr) {
-    const showToast = function(msg){
-      try { window.parent.postMessage({ widgetId: WID, type: 'tavern:toast', text: String(msg || '') }, '*'); } catch(e){}
-    };
-    window.toastr = { info: showToast, success: showToast, warning: showToast, error: showToast };
+    let parentToastr = null;
+    try {
+      if (HOST_PARENT && HOST_PARENT !== window && HOST_PARENT.toastr && typeof HOST_PARENT.toastr.info === 'function') {
+        parentToastr = HOST_PARENT.toastr;
+      }
+    } catch {}
+    if (parentToastr) {
+      window.toastr = parentToastr;
+    } else {
+      const toastrOptions = { timeOut: 3500, extendedTimeOut: 1000, closeButton: false, progressBar: false, escapeHtml: true };
+      const emitToast = (level) => function(msg, title, overrides){
+        try {
+          HOST_PARENT.postMessage({
+            widgetId: WID,
+            type: 'tavern:toast',
+            level,
+            text: String(msg ?? ''),
+            title: title != null ? String(title) : '',
+            options: Object.assign({}, toastrOptions, overrides && typeof overrides === 'object' ? overrides : {}),
+          }, '*');
+        } catch(e){}
+        return null;
+      };
+      const clearToast = () => {
+        try { HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:toastClear' }, '*'); } catch {}
+      };
+      window.toastr = {
+        options: toastrOptions,
+        info: emitToast('info'),
+        success: emitToast('success'),
+        warning: emitToast('warning'),
+        error: emitToast('error'),
+        clear: clearToast,
+        remove: clearToast,
+      };
+    }
   }
 
   function ownedCallback(fn, ownerScript = String(window.__TAVERN_CURRENT_SCRIPT__ || ''), ownerId = String(window.__TAVERN_CURRENT_SCRIPT_ID__ || '')){
@@ -981,7 +1049,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (mode === 'first' || mode === 'last') stop();
     const list = LISTENERS.get(evt) || [];
     const priority = mode === 'first' ? -1 : mode === 'last' ? 1 : 0;
-    const entry = { fn, invoke: ownedCallback(fn, owner, id), once: mode === 'once', priority };
+    const resolvedOwnerId = String(id || window.__TAVERN_CURRENT_SCRIPT_ID__ || '');
+    const entry = { fn, invoke: ownedCallback(fn, owner, id), once: mode === 'once', priority, ownerId: resolvedOwnerId };
     if (!list.some(item => item.fn === fn)) {
       if (mode === 'first') {
         list.unshift(entry);
@@ -1012,8 +1081,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const list = LISTENERS.get(evt) || [];
     LISTENERS.set(evt, list.filter(entry => entry.fn !== fn));
   }
-  function eventClearEvent(evt){
-    LISTENERS.delete(evt);
+  function eventClearEvent(evt, ownerId){
+    const scopeOwner = ownerId !== undefined ? String(ownerId || '') : String(window.__TAVERN_CURRENT_SCRIPT_ID__ || '');
+    if (!scopeOwner) {
+      LISTENERS.delete(evt);
+      return;
+    }
+    const list = LISTENERS.get(evt);
+    if (!list) return;
+    const kept = list.filter(entry => entry.ownerId !== scopeOwner);
+    if (kept.length > 0) LISTENERS.set(evt, kept);
+    else LISTENERS.delete(evt);
   }
   function eventClearListener(fn){
     if (typeof fn !== 'function') return;
@@ -1023,8 +1101,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       else LISTENERS.delete(evt);
     });
   }
-  function eventClearAll(){
-    LISTENERS.clear();
+  function eventClearAll(ownerId){
+    const scopeOwner = ownerId !== undefined ? String(ownerId || '') : String(window.__TAVERN_CURRENT_SCRIPT_ID__ || '');
+    if (!scopeOwner) {
+      LISTENERS.clear();
+      return;
+    }
+    LISTENERS.forEach(function(list, evt){
+      const kept = list.filter(entry => entry.ownerId !== scopeOwner);
+      if (kept.length > 0) LISTENERS.set(evt, kept);
+      else LISTENERS.delete(evt);
+    });
   }
 
   function normalizeVarPath(path){
@@ -1945,6 +2032,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return regex_placement.AI_OUTPUT;
   }
+  function escapeRegExpLiteral(text){
+    return String(text).replace(/[.*+?^$()|[\\]\\\\{}]/g, '\\\\$&');
+  }
+  function applyTrimStrings(text, trims){
+    let val = String(text ?? '');
+    for (let t = 0; t < trims.length; t++){
+      if (trims[t]) val = val.split(trims[t]).join('');
+    }
+    return val;
+  }
   function formatAsTavernRegexedString(str, placement, viewOrOption, maybeOption){
     let out = String(str ?? '');
     if (!out || !Array.isArray(REGEX_SCRIPTS) || REGEX_SCRIPTS.length === 0) return out;
@@ -1955,34 +2052,48 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const isPrompt = typeof viewOrOption === 'string'
       ? viewOrOption.trim().toLowerCase() === 'prompt'
       : Boolean(option.is_prompt);
-    const depth = typeof option.depth === 'number' ? option.depth : 0;
+    const hasDepth = typeof option.depth === 'number' && Number.isFinite(option.depth);
+    const depth = hasDepth ? option.depth : null;
     for (let i = 0; i < REGEX_SCRIPTS.length; i++){
       const sc = REGEX_SCRIPTS[i];
       if (!sc || sc.disabled || !sc.findRegex) continue;
+      if (sc.strictPlacement && (!Array.isArray(sc.placement) || sc.placement.length === 0)) continue;
       if (Array.isArray(sc.placement) && sc.placement.length > 0 && sc.placement.indexOf(targetPlacement) === -1) continue;
       if (!isPrompt && sc.promptOnly && !sc.markdownOnly) continue;
       if (isPrompt && sc.markdownOnly && !sc.promptOnly) continue;
-      if (typeof sc.minDepth === 'number' && depth < sc.minDepth) continue;
-      if (typeof sc.maxDepth === 'number' && depth > sc.maxDepth) continue;
-      const re = parseSandboxRegex(sc.findRegex);
+      if (hasDepth && typeof sc.minDepth === 'number' && depth < sc.minDepth) continue;
+      if (hasDepth && typeof sc.maxDepth === 'number' && depth > sc.maxDepth) continue;
+      let patternStr = String(sc.findRegex);
+      if (sc.substituteRegex === 1) {
+        patternStr = substitudeMacros(patternStr);
+      } else if (sc.substituteRegex === 2) {
+        patternStr = patternStr.replace(/\\{\\{[^{}]+\\}\\}/g, function(m){ return escapeRegExpLiteral(substitudeMacros(m)); });
+      }
+      const re = parseSandboxRegex(patternStr);
       if (!re) continue;
-      const rawReplace = String(sc.replaceString ?? '');
+      // Expand macros in template BEFORE interpolating matched prose so prose {{...}} stays untouched
+      const rawReplace = substitudeMacros(String(sc.replaceString ?? ''));
       const trims = Array.isArray(sc.trimStrings) ? sc.trimStrings : [];
       try {
         out = out.replace(re, function(){
           const args = Array.prototype.slice.call(arguments);
-          let matched = String(args[0] ?? '');
-          for (let t = 0; t < trims.length; t++){
-            if (trims[t]) matched = matched.split(trims[t]).join('');
-          }
+          const matched = applyTrimStrings(args[0], trims);
+          const maybeGroups = args[args.length - 1];
+          const namedGroups = (maybeGroups && typeof maybeGroups === 'object' && !Array.isArray(maybeGroups)) ? maybeGroups : null;
           let rep = rawReplace.split('{{match}}').join(matched);
-          rep = rep.replace(/\\$(\\d+)/g, function(full, gIdx){
+          rep = rep.replace(/\\$(\\$|&|<([^>]+)>|(\\d+))/g, function(full, token, groupName, gIdx){
+            if (token === '$') return '$';
+            if (token === '&') return matched;
+            if (groupName !== undefined) {
+              const gVal = namedGroups && typeof namedGroups[groupName] === 'string' ? namedGroups[groupName] : '';
+              return applyTrimStrings(gVal, trims);
+            }
             const idx = Number(gIdx);
             if (idx === 0) return matched;
             const val = args[idx];
-            return typeof val === 'string' ? val : '';
+            return typeof val === 'string' ? applyTrimStrings(val, trims) : '';
           });
-          return substitudeMacros(rep);
+          return rep;
         });
       } catch(e){
         reportScriptError('formatAsTavernRegexedString', e);
@@ -2176,28 +2287,60 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function buttonEvent(id, name){ return 'script_button::' + id + '::' + String(name || ''); }
   function scriptButtons(id){ return cloneDeep(window.__TAVERN_SCRIPT_REGISTRY__.get(id)?.buttons || []); }
   function setButtons(id, buttons, append){
-    if (!Array.isArray(buttons)) return;
+    if (!Array.isArray(buttons)) return scriptButtons(id);
     const registry = window.__TAVERN_SCRIPT_REGISTRY__;
-    const script = registry.get(id) || { id, name: getScriptName(), buttons: [] };
+    const script = registry.get(id) || { id, name: getScriptName(), info: '', buttons: [] };
     const next = append ? script.buttons.slice() : [];
     for (const button of buttons) {
       if (button && typeof button.name === 'string' && button.name && (!append || !next.some(b => b.name === button.name))) {
         next.push({ name: button.name, visible: button.visible !== false });
       }
     }
-    if (JSON.stringify(script.buttons) === JSON.stringify(next)) return;
-    script.buttons = next;
+    if (JSON.stringify(script.buttons) !== JSON.stringify(next)) {
+      script.buttons = next;
+      registry.set(id, script);
+      HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:scriptButtonsSync', scriptId: id, buttons: next }, '*');
+    }
+    return cloneDeep(script.buttons);
+  }
+  function updateButtonsWith(id, updater){
+    const current = scriptButtons(id);
+    const next = typeof updater === 'function' ? updater(current) : current;
+    return setButtons(id, Array.isArray(next) ? next : current, false);
+  }
+  function getAllEnabledScriptButtons(){
+    const out = {};
+    window.__TAVERN_SCRIPT_REGISTRY__.forEach((entry, id) => {
+      if (entry && Array.isArray(entry.buttons)) {
+        out[id] = cloneDeep(entry.buttons.filter(b => b && b.visible !== false));
+      }
+    });
+    return out;
+  }
+  function getScriptInfoById(id){
+    return String(window.__TAVERN_SCRIPT_REGISTRY__.get(id)?.info ?? '');
+  }
+  function replaceScriptInfoById(id, info){
+    const registry = window.__TAVERN_SCRIPT_REGISTRY__;
+    const script = registry.get(id) || { id, name: getScriptName(), info: '', buttons: [] };
+    script.info = String(info ?? '');
     registry.set(id, script);
-    window.parent.postMessage({ widgetId: WID, type: 'tavern:scriptButtonsSync', scriptId: id, buttons: next }, '*');
+    return script.info;
   }
   window.__tavernGetButtonEvent = buttonEvent;
   window.__tavernGetScriptButtons = scriptButtons;
   window.__tavernReplaceScriptButtons = (id, buttons) => setButtons(id, buttons, false);
   window.__tavernAppendInexistentScriptButtons = (id, buttons) => setButtons(id, buttons, true);
+  window.__tavernUpdateScriptButtonsWith = updateButtonsWith;
+  window.__tavernGetScriptInfo = getScriptInfoById;
+  window.__tavernReplaceScriptInfo = replaceScriptInfoById;
   const getButtonEvent = name => buttonEvent(getScriptId(), name);
-  const getScriptButtons = () => scriptButtons(getScriptId());
-  const replaceScriptButtons = buttons => setButtons(getScriptId(), buttons, false);
-  const appendInexistentScriptButtons = buttons => setButtons(getScriptId(), buttons, true);
+  const getScriptButtons = (id) => scriptButtons(id || getScriptId());
+  const replaceScriptButtons = (arg1, arg2) => Array.isArray(arg1) ? setButtons(getScriptId(), arg1, false) : setButtons(arg1 || getScriptId(), arg2, false);
+  const appendInexistentScriptButtons = (arg1, arg2) => Array.isArray(arg1) ? setButtons(getScriptId(), arg1, true) : setButtons(arg1 || getScriptId(), arg2, true);
+  const updateScriptButtonsWith = (arg1, arg2) => typeof arg1 === 'function' ? updateButtonsWith(getScriptId(), arg1) : updateButtonsWith(arg1 || getScriptId(), arg2);
+  const getScriptInfo = (id) => getScriptInfoById(id || getScriptId());
+  const replaceScriptInfo = (info, id) => replaceScriptInfoById(id || getScriptId(), info);
   function getScriptName(){ return String(window.__TAVERN_CURRENT_SCRIPT__ || 'tavern-helper'); }
   function getIframeName(){ return WID; }
   function getCurrentCharacterName(){ return CHAR; }
@@ -2368,6 +2511,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function isPresetPlaceholderPrompt(prompt){ return Boolean(prompt && PRESET_PH_IDS.has(prompt.id)); }
   function isPresetNormalPrompt(prompt){ return Boolean(prompt) && !isPresetSystemPrompt(prompt) && !isPresetPlaceholderPrompt(prompt); }
 
+  const DEFAULT_PRESET = ${safeJsonForInlineScript(DEFAULT_TAVERN_PRESET)};
   let PRESET_NAMES = ${safeJsonForInlineScript(opts.presetNames ?? [])};
   let ACTIVE_PRESET_NAME = ${safeJsonForInlineScript(opts.activePresetName ?? '')};
   const PRESET_CACHE = new Map();
@@ -2381,25 +2525,46 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     preset: ${safeJsonForInlineScript(opts.presetRegexes ?? [])},
     character: ${safeJsonForInlineScript(opts.charRegexes ?? [])},
   };
+  const CHAR_REGEX_CACHE = new Map();
+  if (CHAR) CHAR_REGEX_CACHE.set(CHAR, cloneDeep(REGEX_BUCKETS.character));
   const PENDING_PRESET_MUTATIONS = new Map();
   const PENDING_PRESET_GETS = new Map();
+  const PENDING_REGEX_GETS = new Map();
   let presetReqSeq = 0;
 
-  function makeEmptyPreset(){
+  function tavernRegexToRuntimeScript(r){
+    const src = (r && r.source && typeof r.source === 'object') ? r.source : {};
+    const dest = (r && r.destination && typeof r.destination === 'object') ? r.destination : {};
+    const placement = [];
+    if (src.user_input) placement.push(1);
+    if (src.ai_output) placement.push(2);
+    if (src.slash_command) placement.push(3);
+    if (src.world_info) placement.push(5);
+    if (src.reasoning) placement.push(6);
     return {
-      settings: {
-        max_context: 200000, max_completion_tokens: 4096, reply_count: 1, should_stream: true,
-        temperature: 1, frequency_penalty: 0, presence_penalty: 0, repetition_penalty: 1,
-        top_p: 1, min_p: 0, top_k: 0, top_a: 0, seed: -1, squash_system_messages: false,
-        reasoning_effort: 'auto', request_thoughts: false, request_images: false,
-        enable_function_calling: false, enable_web_search: false,
-        allow_sending_images: 'disabled', allow_sending_videos: false,
-        character_name_prefix: 'none', wrap_user_messages_in_quotes: false,
-      },
-      prompts: [],
-      prompts_unused: [],
-      extensions: { regex_scripts: [], tavern_helper: { scripts: [], variables: {} } },
+      findRegex: String(r?.find_regex ?? ''),
+      replaceString: String(r?.replace_string ?? ''),
+      disabled: r?.enabled === false,
+      placement,
+      strictPlacement: placement.length === 0,
+      trimStrings: Array.isArray(r?.trim_strings) ? r.trim_strings.map(String) : [],
+      markdownOnly: Boolean(dest.display),
+      promptOnly: Boolean(dest.prompt),
+      minDepth: typeof r?.min_depth === 'number' ? r.min_depth : null,
+      maxDepth: typeof r?.max_depth === 'number' ? r.max_depth : null,
+      substituteRegex: typeof r?.substitute_regex === 'number' ? r.substitute_regex : 0,
     };
+  }
+  function syncLiveRegexScriptsFromBuckets(){
+    const combined = []
+      .concat(REGEX_BUCKETS.global || [])
+      .concat(REGEX_BUCKETS.preset || [])
+      .concat(REGEX_BUCKETS.character || []);
+    REGEX_SCRIPTS = combined.map(tavernRegexToRuntimeScript);
+  }
+
+  function makeEmptyPreset(){
+    return cloneDeep(DEFAULT_PRESET);
   }
   function deepMergePreset(target, patch){
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch;
@@ -2421,39 +2586,112 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const requestId = 'pm-' + (++presetReqSeq) + '-' + Date.now();
       const timer = setTimeout(() => {
         PENDING_PRESET_MUTATIONS.delete(requestId);
-        resolve(false);
-      }, 12000);
-      PENDING_PRESET_MUTATIONS.set(requestId, (ok) => {
+        resolve({ ok: false });
+      }, 15000);
+      PENDING_PRESET_MUTATIONS.set(requestId, (result) => {
         clearTimeout(timer);
         PENDING_PRESET_MUTATIONS.delete(requestId);
-        resolve(Boolean(ok));
+        if (result && typeof result === 'object') resolve(result);
+        else resolve({ ok: Boolean(result) });
       });
       try {
-        window.parent.postMessage(Object.assign({ widgetId: WID, requestId }, payload), '*');
+        HOST_PARENT.postMessage(Object.assign({ widgetId: WID, requestId }, payload), '*');
       } catch {
         clearTimeout(timer);
         PENDING_PRESET_MUTATIONS.delete(requestId);
-        resolve(false);
+        resolve({ ok: false });
+      }
+    });
+  }
+  function fetchPresetAsync(name){
+    const key = String(name || '');
+    if (!key) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const requestId = 'pg-' + (++presetReqSeq) + '-' + Date.now();
+      const timer = setTimeout(() => {
+        PENDING_PRESET_GETS.delete(requestId);
+        resolve(null);
+      }, 12000);
+      PENDING_PRESET_GETS.set(requestId, (found, preset) => {
+        clearTimeout(timer);
+        PENDING_PRESET_GETS.delete(requestId);
+        if (found && preset && typeof preset === 'object') {
+          const cloned = cloneDeep(preset);
+          PRESET_CACHE.set(key, cloned);
+          if (key === ACTIVE_PRESET_NAME || key === 'in_use') {
+            PRESET_CACHE.set('in_use', cloneDeep(cloned));
+            if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(cloned));
+          }
+          resolve(cloneDeep(cloned));
+        } else {
+          resolve(null);
+        }
+      });
+      try {
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:presetGet', requestId, name: key }, '*');
+      } catch {
+        clearTimeout(timer);
+        PENDING_PRESET_GETS.delete(requestId);
+        resolve(null);
       }
     });
   }
   function prefetchPreset(name){
     if (!name || name === 'in_use' || PRESET_CACHE.has(name)) return;
-    const requestId = 'pg-' + (++presetReqSeq) + '-' + Date.now();
-    PENDING_PRESET_GETS.set(requestId, (found, preset) => {
-      PENDING_PRESET_GETS.delete(requestId);
-      if (found && preset && typeof preset === 'object') {
-        PRESET_CACHE.set(name, cloneDeep(preset));
+    void fetchPresetAsync(name);
+  }
+  async function ensurePresetLoaded(preset_name){
+    const key = !preset_name || preset_name === 'in_use' ? 'in_use' : String(preset_name);
+    if (key === 'in_use' || (ACTIVE_PRESET_NAME && key === ACTIVE_PRESET_NAME)) {
+      const cur = PRESET_CACHE.get('in_use') || (ACTIVE_PRESET_NAME ? PRESET_CACHE.get(ACTIVE_PRESET_NAME) : null);
+      if (cur) return cloneDeep(cur);
+      const fetched = await fetchPresetAsync(ACTIVE_PRESET_NAME || 'in_use');
+      if (fetched) return fetched;
+      throw new Error('No active preset loaded');
+    }
+    if (PRESET_CACHE.has(key)) return cloneDeep(PRESET_CACHE.get(key));
+    try {
+      const parentCache = HOST_PARENT && HOST_PARENT.__tavernPresetCache;
+      if (parentCache && typeof parentCache.get === 'function' && parentCache.has(key)) {
+        const hit = parentCache.get(key);
+        PRESET_CACHE.set(key, cloneDeep(hit));
+        return cloneDeep(hit);
+      }
+    } catch {}
+    if (PRESET_NAMES.includes(key)) {
+      const fetched = await fetchPresetAsync(key);
+      if (fetched) return fetched;
+    }
+    throw new Error('Preset not found: ' + key);
+  }
+  function fetchRegexesAsync(scope, targetName){
+    return new Promise((resolve) => {
+      const requestId = 'rg-' + (++presetReqSeq) + '-' + Date.now();
+      const timer = setTimeout(() => {
+        PENDING_REGEX_GETS.delete(requestId);
+        resolve({ found: false, regexes: [] });
+      }, 12000);
+      PENDING_REGEX_GETS.set(requestId, (found, regexes) => {
+        clearTimeout(timer);
+        PENDING_REGEX_GETS.delete(requestId);
+        const list = Array.isArray(regexes) ? cloneDeep(regexes) : [];
+        if (found && scope === 'character' && targetName) {
+          CHAR_REGEX_CACHE.set(targetName, cloneDeep(list));
+        }
+        resolve({ found: Boolean(found), regexes: list });
+      });
+      try {
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:regexGet', requestId, scope, targetName }, '*');
+      } catch {
+        clearTimeout(timer);
+        PENDING_REGEX_GETS.delete(requestId);
+        resolve({ found: false, regexes: [] });
       }
     });
-    try {
-      window.parent.postMessage({ widgetId: WID, type: 'tavern:presetGet', requestId, name }, '*');
-    } catch {
-      PENDING_PRESET_GETS.delete(requestId);
-    }
   }
   function getPresetNames(){
-    return PRESET_NAMES.slice();
+    const rest = PRESET_NAMES.filter((n) => n !== 'in_use');
+    return ['in_use'].concat(rest);
   }
   function getLoadedPresetName(){
     return ACTIVE_PRESET_NAME || '';
@@ -2467,7 +2705,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (PRESET_CACHE.has(key)) return cloneDeep(PRESET_CACHE.get(key));
     try {
-      const parentCache = window.parent && window.parent.__tavernPresetCache;
+      const parentCache = HOST_PARENT && HOST_PARENT.__tavernPresetCache;
       if (parentCache && typeof parentCache.get === 'function' && parentCache.has(key)) {
         const hit = parentCache.get(key);
         PRESET_CACHE.set(key, cloneDeep(hit));
@@ -2476,7 +2714,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     } catch {}
     if (PRESET_NAMES.includes(key)) {
       prefetchPreset(key);
-      return makeEmptyPreset();
+      throw new Error('Preset "' + key + '" is not yet cached locally; retry shortly or use await updatePresetWith/setPreset.');
     }
     throw new Error('Preset not found: ' + key);
   }
@@ -2487,29 +2725,67 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     const next = cloneDeep(preset && typeof preset === 'object' ? preset : makeEmptyPreset());
     const isActive = key === 'in_use' || (ACTIVE_PRESET_NAME && key === ACTIVE_PRESET_NAME);
+    const prevInUse = isActive && PRESET_CACHE.has('in_use') ? cloneDeep(PRESET_CACHE.get('in_use')) : null;
+    const prevKey = PRESET_CACHE.has(key) ? cloneDeep(PRESET_CACHE.get(key)) : null;
+    const prevPresetRegex = isActive ? cloneDeep(REGEX_BUCKETS.preset) : null;
+
     if (isActive) {
       PRESET_CACHE.set('in_use', cloneDeep(next));
       if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(next));
       if (next.extensions && Array.isArray(next.extensions.regex_scripts)) {
         REGEX_BUCKETS.preset = cloneDeep(next.extensions.regex_scripts);
+        syncLiveRegexScriptsFromBuckets();
       }
     } else {
       PRESET_CACHE.set(key, cloneDeep(next));
     }
-    await postPresetMutation({ type: 'tavern:presetReplace', name: key, preset: next, createIfMissing: false });
+    const res = await postPresetMutation({ type: 'tavern:presetReplace', name: key, preset: next, createIfMissing: false });
+    if (!res.ok) {
+      // Roll back optimistic cache update on failure
+      if (isActive) {
+        if (prevInUse) PRESET_CACHE.set('in_use', prevInUse); else PRESET_CACHE.delete('in_use');
+        if (ACTIVE_PRESET_NAME) {
+          if (prevInUse) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(prevInUse));
+          else PRESET_CACHE.delete(ACTIVE_PRESET_NAME);
+        }
+        if (prevPresetRegex) {
+          REGEX_BUCKETS.preset = prevPresetRegex;
+          syncLiveRegexScriptsFromBuckets();
+        }
+      } else if (prevKey) {
+        PRESET_CACHE.set(key, prevKey);
+      } else {
+        PRESET_CACHE.delete(key);
+      }
+      throw new Error('Failed to save preset: ' + key);
+    }
+    if (res.preset && typeof res.preset === 'object') {
+      const canonical = cloneDeep(res.preset);
+      if (isActive) {
+        PRESET_CACHE.set('in_use', cloneDeep(canonical));
+        if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(canonical));
+        if (canonical.extensions && Array.isArray(canonical.extensions.regex_scripts)) {
+          REGEX_BUCKETS.preset = cloneDeep(canonical.extensions.regex_scripts);
+          syncLiveRegexScriptsFromBuckets();
+        }
+      } else {
+        PRESET_CACHE.set(key, canonical);
+      }
+    }
     if (isActive) {
-      try { await eventEmit(eventTypes.PRESET_CHANGED, { name: ACTIVE_PRESET_NAME || key }); } catch {}
-      try { await eventEmit(eventTypes.OAI_PRESET_CHANGED_AFTER, { name: ACTIVE_PRESET_NAME || key }); } catch {}
+      const activeName = ACTIVE_PRESET_NAME || key;
+      try { await eventEmit(eventTypes.PRESET_CHANGED, { apiId: 'openai', name: activeName }); } catch {}
+      try { await eventEmit(eventTypes.OAI_PRESET_CHANGED_AFTER, { name: activeName }); } catch {}
     }
   }
   async function setPreset(preset_name, partialPreset, options){
-    const current = getPreset(preset_name);
+    const current = await ensurePresetLoaded(preset_name);
     const merged = deepMergePreset(current, partialPreset);
     await replacePreset(preset_name, merged, options);
     return cloneDeep(merged);
   }
   async function updatePresetWith(preset_name, updater, options){
-    const current = getPreset(preset_name);
+    const current = await ensurePresetLoaded(preset_name);
     const result = typeof updater === 'function' ? await updater(current) : current;
     const next = result && typeof result === 'object' ? result : current;
     await replacePreset(preset_name, next, options);
@@ -2519,15 +2795,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const key = String(preset_name || '').trim();
     if (!key || key === 'in_use' || PRESET_NAMES.includes(key)) return false;
     const next = cloneDeep(preset && typeof preset === 'object' ? preset : makeEmptyPreset());
+    const res = await postPresetMutation({ type: 'tavern:presetReplace', name: key, preset: next, createIfMissing: true });
+    if (!res.ok) return false;
     PRESET_NAMES.push(key);
-    PRESET_CACHE.set(key, cloneDeep(next));
-    return await postPresetMutation({ type: 'tavern:presetReplace', name: key, preset: next, createIfMissing: true });
+    PRESET_CACHE.set(key, cloneDeep(res.preset && typeof res.preset === 'object' ? res.preset : next));
+    return true;
   }
   async function createOrReplacePreset(preset_name, preset, options){
     const key = !preset_name || preset_name === 'in_use' ? 'in_use' : String(preset_name);
     if (key !== 'in_use' && !PRESET_NAMES.includes(key)) {
-      await createPreset(key, preset);
-      return true;
+      return await createPreset(key, preset);
     }
     await replacePreset(key, preset || makeEmptyPreset(), options);
     return false;
@@ -2535,34 +2812,67 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   async function deletePreset(preset_name){
     const key = String(preset_name || '').trim();
     if (!key || key === 'in_use' || !PRESET_NAMES.includes(key)) return false;
+    const res = await postPresetMutation({ type: 'tavern:presetDelete', name: key });
+    if (!res.ok) return false;
     PRESET_NAMES = PRESET_NAMES.filter((n) => n !== key);
     PRESET_CACHE.delete(key);
     if (ACTIVE_PRESET_NAME === key) {
       ACTIVE_PRESET_NAME = '';
       PRESET_CACHE.delete('in_use');
     }
-    return await postPresetMutation({ type: 'tavern:presetDelete', name: key });
+    try { await eventEmit(eventTypes.PRESET_DELETED, { apiId: 'openai', name: key }); } catch {}
+    return true;
   }
   async function renamePreset(preset_name, new_name){
     const oldKey = String(preset_name || '').trim();
     const nextKey = String(new_name || '').trim();
     if (!oldKey || !nextKey || oldKey === 'in_use' || nextKey === 'in_use') return false;
     const idx = PRESET_NAMES.indexOf(oldKey);
-    if (idx === -1) return false;
+    if (idx === -1 || (nextKey !== oldKey && PRESET_NAMES.includes(nextKey))) return false;
+    try { await eventEmit(eventTypes.PRESET_RENAMED_BEFORE, { apiId: 'openai', oldName: oldKey, newName: nextKey }); } catch {}
+    const res = await postPresetMutation({ type: 'tavern:presetRename', name: oldKey, newName: nextKey });
+    if (!res.ok) return false;
     PRESET_NAMES[idx] = nextKey;
     if (PRESET_CACHE.has(oldKey)) {
       PRESET_CACHE.set(nextKey, PRESET_CACHE.get(oldKey));
       PRESET_CACHE.delete(oldKey);
     }
     if (ACTIVE_PRESET_NAME === oldKey) ACTIVE_PRESET_NAME = nextKey;
-    return await postPresetMutation({ type: 'tavern:presetRename', name: oldKey, newName: nextKey });
+    try { await eventEmit(eventTypes.PRESET_RENAMED, { apiId: 'openai', oldName: oldKey, newName: nextKey }); } catch {}
+    return true;
   }
   function loadPreset(preset_name){
     const key = String(preset_name || '').trim();
     if (!key || key === 'in_use' || !PRESET_NAMES.includes(key)) return false;
+    const prevName = ACTIVE_PRESET_NAME;
+    try { void eventEmit(eventTypes.OAI_PRESET_CHANGED_BEFORE, { name: prevName, nextName: key }); } catch {}
     ACTIVE_PRESET_NAME = key;
-    if (PRESET_CACHE.has(key)) PRESET_CACHE.set('in_use', cloneDeep(PRESET_CACHE.get(key)));
-    void postPresetMutation({ type: 'tavern:presetLoad', name: key });
+    if (PRESET_CACHE.has(key)) {
+      const target = cloneDeep(PRESET_CACHE.get(key));
+      PRESET_CACHE.set('in_use', target);
+      if (target.extensions && Array.isArray(target.extensions.regex_scripts)) {
+        REGEX_BUCKETS.preset = cloneDeep(target.extensions.regex_scripts);
+        syncLiveRegexScriptsFromBuckets();
+      }
+    } else {
+      // Avoid serving stale previous preset as 'in_use' while loading target
+      PRESET_CACHE.delete('in_use');
+      void fetchPresetAsync(key).then((loaded) => {
+        if (loaded && ACTIVE_PRESET_NAME === key) {
+          PRESET_CACHE.set('in_use', cloneDeep(loaded));
+          if (loaded.extensions && Array.isArray(loaded.extensions.regex_scripts)) {
+            REGEX_BUCKETS.preset = cloneDeep(loaded.extensions.regex_scripts);
+            syncLiveRegexScriptsFromBuckets();
+          }
+        }
+      });
+    }
+    void postPresetMutation({ type: 'tavern:presetLoad', name: key }).then((res) => {
+      if (res.ok) {
+        try { void eventEmit(eventTypes.PRESET_CHANGED, { apiId: 'openai', name: key }); } catch {}
+        try { void eventEmit(eventTypes.OAI_PRESET_CHANGED_AFTER, { name: key }); } catch {}
+      }
+    });
     return true;
   }
 
@@ -2583,7 +2893,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return list;
     }
     if (option.type === 'global') return cloneDeep(REGEX_BUCKETS.global);
-    if (option.type === 'character') return cloneDeep(REGEX_BUCKETS.character);
+    if (option.type === 'character') {
+      const targetName = option.name;
+      if (!targetName || targetName === 'current' || targetName === CHAR) {
+        return cloneDeep(REGEX_BUCKETS.character);
+      }
+      if (CHAR_REGEX_CACHE.has(targetName)) {
+        return cloneDeep(CHAR_REGEX_CACHE.get(targetName));
+      }
+      void fetchRegexesAsync('character', targetName);
+      return [];
+    }
     if (option.type === 'preset') {
       const targetName = option.name || 'in_use';
       if (targetName === 'in_use' || targetName === ACTIVE_PRESET_NAME) {
@@ -2606,35 +2926,79 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (!option || option.type === undefined) {
       const scope = (option && option.scope) || 'all';
       if (scope === 'all' || scope === 'global') {
-        const g = arr.filter((r) => r.scope === 'global');
-        REGEX_BUCKETS.global = cloneDeep(g);
-        await postPresetMutation({ type: 'tavern:regexReplace', scope: 'global', regexes: g });
+        const g = scope === 'global'
+          ? arr.filter((r) => !r.scope || r.scope === 'global')
+          : arr.filter((r) => r.scope === 'global');
+        const res = await postPresetMutation({ type: 'tavern:regexReplace', scope: 'global', regexes: g });
+        if (!res.ok) throw new Error('Failed to save global regexes');
+        REGEX_BUCKETS.global = cloneDeep(Array.isArray(res.regexes) ? res.regexes : g);
       }
       if (scope === 'all' || scope === 'character') {
-        const c = arr.filter((r) => r.scope === 'character');
-        REGEX_BUCKETS.character = cloneDeep(c);
-        await postPresetMutation({ type: 'tavern:regexReplace', scope: 'character', regexes: c });
+        const c = scope === 'character'
+          ? arr.filter((r) => !r.scope || r.scope === 'character')
+          : arr.filter((r) => r.scope === 'character');
+        const res = await postPresetMutation({ type: 'tavern:regexReplace', scope: 'character', regexes: c });
+        if (!res.ok) throw new Error('Failed to save character regexes');
+        REGEX_BUCKETS.character = cloneDeep(Array.isArray(res.regexes) ? res.regexes : c);
+        if (CHAR) CHAR_REGEX_CACHE.set(CHAR, cloneDeep(REGEX_BUCKETS.character));
       }
+      syncLiveRegexScriptsFromBuckets();
       return;
     }
     if (option.type === 'global') {
-      REGEX_BUCKETS.global = cloneDeep(arr);
-      await postPresetMutation({ type: 'tavern:regexReplace', scope: 'global', regexes: arr });
+      const res = await postPresetMutation({ type: 'tavern:regexReplace', scope: 'global', regexes: arr });
+      if (!res.ok) throw new Error('Failed to save global regexes');
+      REGEX_BUCKETS.global = cloneDeep(Array.isArray(res.regexes) ? res.regexes : arr);
+      syncLiveRegexScriptsFromBuckets();
     } else if (option.type === 'character') {
-      if (!option.name || option.name === 'current') REGEX_BUCKETS.character = cloneDeep(arr);
-      await postPresetMutation({ type: 'tavern:regexReplace', scope: 'character', targetName: option.name, regexes: arr });
+      const targetName = option.name;
+      const res = await postPresetMutation({ type: 'tavern:regexReplace', scope: 'character', targetName, regexes: arr });
+      if (!res.ok) throw new Error('Failed to save character regexes');
+      const saved = cloneDeep(Array.isArray(res.regexes) ? res.regexes : arr);
+      if (!targetName || targetName === 'current' || targetName === CHAR) {
+        REGEX_BUCKETS.character = saved;
+        if (CHAR) CHAR_REGEX_CACHE.set(CHAR, cloneDeep(saved));
+        syncLiveRegexScriptsFromBuckets();
+      } else {
+        CHAR_REGEX_CACHE.set(targetName, saved);
+      }
     } else if (option.type === 'preset') {
       const targetName = option.name || 'in_use';
+      const res = await postPresetMutation({ type: 'tavern:regexReplace', scope: 'preset', targetName, regexes: arr });
+      if (!res.ok) throw new Error('Failed to save preset regexes');
+      const saved = cloneDeep(Array.isArray(res.regexes) ? res.regexes : arr);
       if (targetName === 'in_use' || targetName === ACTIVE_PRESET_NAME) {
-        REGEX_BUCKETS.preset = cloneDeep(arr);
+        REGEX_BUCKETS.preset = saved;
         const cur = PRESET_CACHE.get('in_use');
-        if (cur && cur.extensions) cur.extensions.regex_scripts = cloneDeep(arr);
+        if (cur && cur.extensions) cur.extensions.regex_scripts = cloneDeep(saved);
+        if (ACTIVE_PRESET_NAME && PRESET_CACHE.has(ACTIVE_PRESET_NAME)) {
+          const cached = PRESET_CACHE.get(ACTIVE_PRESET_NAME);
+          if (cached && cached.extensions) cached.extensions.regex_scripts = cloneDeep(saved);
+        }
+        syncLiveRegexScriptsFromBuckets();
+      } else if (PRESET_CACHE.has(targetName)) {
+        const cached = PRESET_CACHE.get(targetName);
+        if (cached && cached.extensions) cached.extensions.regex_scripts = cloneDeep(saved);
       }
-      await postPresetMutation({ type: 'tavern:regexReplace', scope: 'preset', targetName, regexes: arr });
     }
   }
   async function updateTavernRegexesWith(updater, option){
-    const current = getTavernRegexes(option);
+    let current;
+    if (option && option.type === 'preset') {
+      const targetName = option.name || 'in_use';
+      if (targetName !== 'in_use' && targetName !== ACTIVE_PRESET_NAME && !PRESET_CACHE.has(targetName)) {
+        const loaded = await ensurePresetLoaded(targetName);
+        current = cloneDeep((loaded.extensions && Array.isArray(loaded.extensions.regex_scripts)) ? loaded.extensions.regex_scripts : []);
+      } else {
+        current = getTavernRegexes(option);
+      }
+    } else if (option && option.type === 'character' && option.name && option.name !== 'current' && option.name !== CHAR && !CHAR_REGEX_CACHE.has(option.name)) {
+      const fetched = await fetchRegexesAsync('character', option.name);
+      if (!fetched.found) throw new Error('Character not found: ' + option.name);
+      current = fetched.regexes;
+    } else {
+      current = getTavernRegexes(option);
+    }
     const result = typeof updater === 'function' ? await updater(current) : current;
     const next = Array.isArray(result) ? result : current;
     await replaceTavernRegexes(next, option);
@@ -2645,7 +3009,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function tavernPresetToOaiSettings(tp){
     const p = tp && typeof tp === 'object' ? tp : makeEmptyPreset();
     const s = p.settings || {};
-    const prompts = (Array.isArray(p.prompts) ? p.prompts : []).map((item) => {
+    const toOaiPrompt = (item) => {
       const isPh = isPresetPlaceholderPrompt(item);
       const isSys = isPresetSystemPrompt(item);
       return {
@@ -2660,9 +3024,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         injection_depth: item.position && typeof item.position.depth === 'number' ? item.position.depth : 4,
         injection_order: item.position && typeof item.position.order === 'number' ? item.position.order : 100,
         forbid_overrides: false,
+        ...(item.extra && typeof item.extra === 'object' ? { extra: cloneDeep(item.extra) } : {}),
       };
-    });
-    const order = prompts.map((item) => ({ identifier: item.identifier, enabled: Boolean(item.enabled) }));
+    };
+    const activePrompts = (Array.isArray(p.prompts) ? p.prompts : []).map(toOaiPrompt);
+    const unusedPrompts = (Array.isArray(p.prompts_unused) ? p.prompts_unused : []).map(toOaiPrompt);
+    const prompts = activePrompts.concat(unusedPrompts);
+    const order = activePrompts.map((item) => ({ identifier: item.identifier, enabled: Boolean(item.enabled) }));
     const oaiRegex = (p.extensions && Array.isArray(p.extensions.regex_scripts) ? p.extensions.regex_scripts : []).map((r) => ({
       id: r.id,
       scriptName: r.script_name,
@@ -2686,6 +3054,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return {
       openai_max_context: s.max_context ?? 200000,
       openai_max_tokens: s.max_completion_tokens ?? 4096,
+      n: s.reply_count ?? 1,
       temperature: s.temperature ?? 1,
       temp_openai: s.temperature ?? 1,
       top_p: s.top_p ?? 1,
@@ -2704,6 +3073,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       repetition_penalty_openai: s.repetition_penalty ?? 1,
       seed: s.seed ?? -1,
       stream_openai: Boolean(s.should_stream ?? true),
+      squash_system_messages: Boolean(s.squash_system_messages ?? false),
+      reasoning_effort: s.reasoning_effort ?? 'auto',
+      show_thoughts: Boolean(s.request_thoughts ?? false),
+      request_images: Boolean(s.request_images ?? false),
+      function_calling: Boolean(s.enable_function_calling ?? false),
+      enable_web_search: Boolean(s.enable_web_search ?? false),
+      image_inlining: s.allow_sending_images && s.allow_sending_images !== 'disabled',
+      inline_image_quality: s.allow_sending_images && s.allow_sending_images !== 'disabled' ? s.allow_sending_images : 'auto',
+      video_inlining: Boolean(s.allow_sending_videos ?? false),
+      wrap_in_quotes: Boolean(s.wrap_user_messages_in_quotes ?? false),
       prompts,
       prompt_order: [{ character_id: 100001, order }],
       extensions: Object.assign({}, p.extensions || {}, { regex_scripts: oaiRegex }),
@@ -2711,39 +3090,105 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function createPresetManagerShim(){
     let workingOai = null;
-    const refreshWorking = () => {
+    let workingPresetKey = '';
+    const ensureWorking = (forceRefresh) => {
+      const curKey = ACTIVE_PRESET_NAME || 'in_use';
+      if (!forceRefresh && workingOai && workingPresetKey === curKey) return workingOai;
+      workingPresetKey = curKey;
       try { workingOai = tavernPresetToOaiSettings(getPreset('in_use')); }
       catch { workingOai = tavernPresetToOaiSettings(makeEmptyPreset()); }
       return workingOai;
     };
+    const savePresetImpl = async (name, settings) => {
+      const target = name || getLoadedPresetName() || 'in_use';
+      const payload = settings || ensureWorking(false);
+      const res = await postPresetMutation({
+        type: 'tavern:presetReplace',
+        name: target,
+        preset: payload,
+        createIfMissing: target !== 'in_use' && !PRESET_NAMES.includes(target),
+      });
+      if (!res.ok) return false;
+      if (target !== 'in_use' && !PRESET_NAMES.includes(target)) PRESET_NAMES.push(target);
+      if (res.preset && typeof res.preset === 'object') {
+        const canonical = cloneDeep(res.preset);
+        const isActive = target === 'in_use' || target === ACTIVE_PRESET_NAME;
+        if (isActive) {
+          PRESET_CACHE.set('in_use', cloneDeep(canonical));
+          if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(canonical));
+          if (canonical.extensions && Array.isArray(canonical.extensions.regex_scripts)) {
+            REGEX_BUCKETS.preset = cloneDeep(canonical.extensions.regex_scripts);
+            syncLiveRegexScriptsFromBuckets();
+          }
+          workingOai = tavernPresetToOaiSettings(canonical);
+          workingPresetKey = ACTIVE_PRESET_NAME || 'in_use';
+        } else {
+          PRESET_CACHE.set(target, canonical);
+        }
+      }
+      return true;
+    };
     return {
       apiId: 'openai',
-      getAllPresets: () => getPresetNames(),
+      getAllPresets: () => PRESET_NAMES.filter((n) => n !== 'in_use'),
       getSelectedPresetName: () => getLoadedPresetName(),
+      getSelectedPreset: () => {
+        const idx = PRESET_NAMES.indexOf(getLoadedPresetName());
+        return idx >= 0 ? idx : undefined;
+      },
+      findPreset: (name) => {
+        const idx = PRESET_NAMES.indexOf(String(name ?? ''));
+        return idx >= 0 ? idx : undefined;
+      },
       getPresetList: () => {
-        const names = getPresetNames();
+        const names = PRESET_NAMES.filter((n) => n !== 'in_use');
         const preset_names = {};
         const presets = names.map((n, idx) => {
           preset_names[n] = idx;
           try { return tavernPresetToOaiSettings(getPreset(n)); }
           catch { return tavernPresetToOaiSettings(makeEmptyPreset()); }
         });
-        return { presets, preset_names, settings: refreshWorking() };
+        return { presets, preset_names, settings: ensureWorking(false) };
       },
       getCompletionPresetByName: (name) => {
-        try { return tavernPresetToOaiSettings(getPreset(name)); } catch { return null; }
+        try { return tavernPresetToOaiSettings(getPreset(name)); } catch { return undefined; }
       },
-      savePreset: async (name, settings) => {
+      getPresetSettings: (name) => {
         const target = name || getLoadedPresetName() || 'in_use';
-        const payload = settings || workingOai || refreshWorking();
-        await postPresetMutation({ type: 'tavern:presetReplace', name: target, preset: payload, createIfMissing: !PRESET_NAMES.includes(target) });
-        if (target !== 'in_use' && !PRESET_NAMES.includes(target)) PRESET_NAMES.push(target);
+        try { return tavernPresetToOaiSettings(getPreset(target)); } catch { return undefined; }
+      },
+      savePreset: savePresetImpl,
+      updatePreset: savePresetImpl,
+      deletePreset: async (name) => deletePreset(name),
+      renamePreset: async (oldName, newName) => renamePreset(oldName, newName),
+      selectPreset: (nameOrIdx) => {
+        if (typeof nameOrIdx === 'number') {
+          const resolved = PRESET_NAMES[nameOrIdx];
+          return resolved ? loadPreset(resolved) : false;
+        }
+        return loadPreset(nameOrIdx);
+      },
+      readPresetExtensionField: ({ path, name } = {}) => {
+        try {
+          const p = getPreset(name || 'in_use');
+          if (!path) return cloneDeep(p.extensions || {});
+          return cloneDeep(getByPath(p.extensions || {}, path));
+        } catch {
+          return undefined;
+        }
+      },
+      writePresetExtensionField: async ({ path, value, name } = {}) => {
+        if (!path) return false;
+        await updatePresetWith(name || 'in_use', (p) => {
+          if (!p.extensions || typeof p.extensions !== 'object') p.extensions = {};
+          setByPath(p.extensions, path, cloneDeep(value));
+          return p;
+        });
         return true;
       },
-      selectPreset: (name) => loadPreset(name),
       saveSettings: async () => {
         if (workingOai) {
-          await postPresetMutation({ type: 'tavern:presetReplace', name: 'in_use', preset: workingOai, createIfMissing: false });
+          await savePresetImpl('in_use', workingOai);
         }
       },
     };
@@ -2805,13 +3250,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     registerVariableSchema: registerVariableSchemaUiOnly,
     getScriptId,
     getScriptName,
+    getScriptInfo,
+    replaceScriptInfo,
     getButtonEvent,
     getScriptButtons,
     replaceScriptButtons,
     appendInexistentScriptButtons,
+    updateScriptButtonsWith,
+    getAllEnabledScriptButtons,
     getIframeName,
     getCurrentCharacterName,
     getCharData,
+    default_preset: DEFAULT_PRESET,
     isPresetNormalPrompt,
     isPresetSystemPrompt,
     isPresetPlaceholderPrompt,
@@ -2838,10 +3288,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
   const POPUP_TYPE_FALLBACK = { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 };
-  const POPUP_RESULT_FALLBACK = { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null };
+  const POPUP_RESULT_FALLBACK = {
+    AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null,
+    CUSTOM1: 1001, CUSTOM2: 1002, CUSTOM3: 1003, CUSTOM4: 1004, CUSTOM5: 1005,
+    CUSTOM6: 1006, CUSTOM7: 1007, CUSTOM8: 1008, CUSTOM9: 1009,
+  };
   function hostPopupApi(){
     try {
-      const pSt = window.parent !== window ? window.parent.SillyTavern : null;
+      const pSt = HOST_PARENT !== window ? HOST_PARENT.SillyTavern : null;
       if (pSt && typeof pSt.callGenericPopup === 'function') return pSt;
     } catch {}
     return null;
@@ -2857,19 +3311,73 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (h && typeof h.Popup === 'function') return new h.Popup(content, type, inputValue, options);
     return { show: () => callGenericPopup(content, type, inputValue, options), complete: () => Promise.resolve() };
   }
+  PopupCompat.show = {
+    text: (header, text, options) => {
+      const h = hostPopupApi();
+      if (h && h.Popup && h.Popup.show) return h.Popup.show.text(header, text, options);
+      return callGenericPopup(header ? ('<h3>' + header + '</h3><div>' + text + '</div>') : text, POPUP_TYPE_FALLBACK.TEXT, '', options);
+    },
+    confirm: (header, text, options) => {
+      const h = hostPopupApi();
+      if (h && h.Popup && h.Popup.show) return h.Popup.show.confirm(header, text, options);
+      return callGenericPopup(header ? ('<h3>' + header + '</h3><div>' + text + '</div>') : text, POPUP_TYPE_FALLBACK.CONFIRM, '', options);
+    },
+    input: (header, text, defaultValue, options) => {
+      const h = hostPopupApi();
+      if (h && h.Popup && h.Popup.show) return h.Popup.show.input(header, text, defaultValue, options);
+      return callGenericPopup(header ? ('<h3>' + header + '</h3><div>' + text + '</div>') : text, POPUP_TYPE_FALLBACK.INPUT, defaultValue ?? '', options);
+    },
+    display: (content, options) => {
+      const h = hostPopupApi();
+      if (h && h.Popup && h.Popup.show) return h.Popup.show.display(content, options);
+      return callGenericPopup(content, POPUP_TYPE_FALLBACK.DISPLAY, '', options);
+    },
+  };
+  PopupCompat.util = {
+    isPopupOpen: () => {
+      const h = hostPopupApi();
+      return Boolean(h && h.Popup && h.Popup.util && h.Popup.util.isPopupOpen());
+    },
+  };
+  const EXTENSION_SETTINGS = (() => {
+    try {
+      const saved = window.localStorage.getItem('__tavern_extension_settings__');
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return {};
+  })();
+  let extSettingsTimer = null;
+  function saveSettings(){
+    try { window.localStorage.setItem('__tavern_extension_settings__', JSON.stringify(EXTENSION_SETTINGS)); } catch {}
+    return Promise.resolve();
+  }
+  function saveSettingsDebounced(){
+    clearTimeout(extSettingsTimer);
+    extSettingsTimer = setTimeout(saveSettings, 300);
+  }
+  async function writeExtensionField(characterId, key, value){
+    setByPath(EXT, key, cloneDeep(value));
+    saveSettingsDebounced();
+  }
   const SillyTavern = {
     name1: USER,
     name2: CHAR,
+    mainApi: 'openai',
     characterId: 0,
     groupId: null,
     get chatId(){ return chatId; },
     onlineStatus: 'connected',
     isSendPress: false,
+    extensionSettings: EXTENSION_SETTINGS,
+    saveSettings,
+    saveSettingsDebounced,
+    substituteParams: substitudeMacros,
+    writeExtensionField,
     POPUP_TYPE: POPUP_TYPE_FALLBACK,
     POPUP_RESULT: POPUP_RESULT_FALLBACK,
     Popup: PopupCompat,
     callGenericPopup,
-    getPresetManager: () => presetManagerShim,
+    getPresetManager: (apiId) => (!apiId || apiId === 'openai') ? presetManagerShim : presetManagerShim,
     getCurrentChatId: () => chatId,
     get characters(){ return [getCharData()]; },
     get chat(){ return contextChat(); },
@@ -2883,16 +3391,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           unregisterFunctionTool: host.unregisterFunctionTool, canPerformToolCalls: host.canPerformToolCalls }),
         name1: USER,
         name2: CHAR,
+        mainApi: 'openai',
         characterId: 0,
         groupId: null,
         chatId,
         onlineStatus: 'connected',
         isSendPress: false,
+        extensionSettings: EXTENSION_SETTINGS,
+        saveSettings,
+        saveSettingsDebounced,
+        substituteParams: substitudeMacros,
+        writeExtensionField,
         POPUP_TYPE: POPUP_TYPE_FALLBACK,
         POPUP_RESULT: POPUP_RESULT_FALLBACK,
         Popup: PopupCompat,
         callGenericPopup,
-        getPresetManager: () => presetManagerShim,
+        getPresetManager: (apiId) => (!apiId || apiId === 'openai') ? presetManagerShim : presetManagerShim,
         getCurrentChatId: () => chatId,
         eventSource, eventTypes, getRequestHeaders,
         characters: [getCharData()],
@@ -3428,7 +3942,168 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return jQ;
   }
 
-  const jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
+  // Helper-runtime parent jQuery + cleanup_protector (matches JS-Slash-Runner parent_jquery.js & cleanup_protector.js)
+  let jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
+  const IS_HELPER_RUNTIME = ${opts.helperRuntime ? 'true' : 'false'};
+  if (IS_HELPER_RUNTIME && HOST_PARENT && HOST_PARENT !== window) {
+    try {
+      const parentJQuery = typeof HOST_PARENT.$ === 'function' ? HOST_PARENT.$ : (typeof HOST_PARENT.jQuery === 'function' ? HOST_PARENT.jQuery : null);
+      const parentDoc = HOST_PARENT.document;
+      if (parentJQuery && parentDoc) {
+        const recordedParentWrites = new Map();
+        const markElementTree = (el) => {
+          if (!el || el.nodeType !== 1) return;
+          try { el.setAttribute('data-th-iframe-id', WID); } catch {}
+          let child = el.firstElementChild;
+          while (child) {
+            markElementTree(child);
+            child = child.nextElementSibling;
+          }
+        };
+        const isHtmlString = (str) => {
+          if (typeof str !== 'string') return false;
+          const trimmed = str.trim();
+          return trimmed.startsWith('<') && trimmed.endsWith('>') && trimmed.length >= 3;
+        };
+        const convertHtmlArgs = (args) => {
+          const out = [];
+          for (let i = 0; i < args.length; i++) {
+            const arg = args[i];
+            if (isHtmlString(arg)) {
+              try {
+                const jq = parentJQuery(arg);
+                jq.each(function(){ markElementTree(this); });
+                out.push(jq);
+                continue;
+              } catch {}
+            }
+            out.push(arg);
+          }
+          return out;
+        };
+        const customJQuery = function(selector, context){
+          const res = parentJQuery(selector, context);
+          Object.setPrototypeOf(res, customJQuery.fn);
+          if (isHtmlString(selector)) {
+            res.each(function(){ markElementTree(this); });
+          }
+          return res;
+        };
+        Object.setPrototypeOf(customJQuery, parentJQuery);
+        customJQuery.fn = customJQuery.prototype = Object.create(parentJQuery.fn);
+        customJQuery.fn.constructor = customJQuery;
+        ['append', 'prepend', 'before', 'after', 'html'].forEach((method) => {
+          customJQuery.fn[method] = function(...args){
+            const converted = convertHtmlArgs(args);
+            const res = parentJQuery.fn[method].apply(this, converted);
+            if (res && res.jquery) Object.setPrototypeOf(res, customJQuery.fn);
+            return res;
+          };
+        });
+        const parentDocumentProxy = new Proxy(parentDoc, {
+          get(target, prop){
+            if (prop === 'createElement') {
+              return function(tagName, options){
+                const el = target.createElement(tagName, options);
+                if (el && el.nodeType === 1) el.setAttribute('data-th-iframe-id', WID);
+                return el;
+              };
+            }
+            if (prop === 'createElementNS') {
+              return function(ns, qualifiedName, options){
+                const el = target.createElementNS(ns, qualifiedName, options);
+                if (el && el.nodeType === 1) el.setAttribute('data-th-iframe-id', WID);
+                return el;
+              };
+            }
+            const val = Reflect.get(target, prop);
+            if (typeof val === 'function') {
+              const desc = Object.getOwnPropertyDescriptor(target, prop);
+              if (desc && !desc.writable && !desc.configurable) return val;
+              return val.bind(target);
+            }
+            return val;
+          },
+        });
+        const parentProxy = new Proxy(HOST_PARENT, {
+          get(target, prop){
+            if (prop === 'parent' || prop === 'window' || prop === 'self' || prop === 'top' || prop === 'globalThis') {
+              return parentProxy;
+            }
+            if (prop === '$' || prop === 'jQuery') return customJQuery;
+            if (prop === 'document') return parentDocumentProxy;
+            const val = Reflect.get(target, prop);
+            if (typeof val === 'function') {
+              const desc = Object.getOwnPropertyDescriptor(target, prop);
+              if (desc && !desc.writable && !desc.configurable) return val;
+              return val.bind(target);
+            }
+            return val;
+          },
+          set(target, prop, value){
+            if (!recordedParentWrites.has(prop)) {
+              const exists = prop in target;
+              recordedParentWrites.set(prop, { exists, originalValue: exists ? target[prop] : undefined });
+            }
+            return Reflect.set(target, prop, value);
+          },
+          deleteProperty(target, prop){
+            if (!recordedParentWrites.has(prop)) {
+              const exists = prop in target;
+              recordedParentWrites.set(prop, { exists, originalValue: exists ? target[prop] : undefined });
+            }
+            return Reflect.deleteProperty(target, prop);
+          },
+          has(target, prop){ return Reflect.has(target, prop); },
+        });
+        try {
+          Object.defineProperty(window, 'parent', { get: () => parentProxy, set: () => {}, configurable: true, enumerable: true });
+        } catch {}
+        try {
+          const topDesc = Object.getOwnPropertyDescriptor(window, 'top');
+          if (!topDesc || topDesc.configurable) {
+            Object.defineProperty(window, 'top', { get: () => parentProxy, set: () => {}, configurable: true, enumerable: true });
+          }
+        } catch {}
+        try {
+          const origCE = document.createElement.bind(document);
+          document.createElement = function(tagName, options){
+            const el = origCE(tagName, options);
+            if (el && el.nodeType === 1) el.setAttribute('data-th-iframe-id', WID);
+            return el;
+          };
+          const origCENS = document.createElementNS.bind(document);
+          document.createElementNS = function(ns, qualifiedName, options){
+            const el = origCENS(ns, qualifiedName, options);
+            if (el && el.nodeType === 1) el.setAttribute('data-th-iframe-id', WID);
+            return el;
+          };
+        } catch {}
+        const cleanupParentDom = () => {
+          recordedParentWrites.forEach((state, prop) => {
+            try {
+              if (state.exists) HOST_PARENT[prop] = state.originalValue;
+              else delete HOST_PARENT[prop];
+            } catch {}
+          });
+          recordedParentWrites.clear();
+          try {
+            const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(WID) : WID;
+            const tagged = Array.from(parentDoc.querySelectorAll('[data-th-iframe-id="' + esc + '"]'));
+            for (let i = 0; i < tagged.length; i++) {
+              const el = tagged[i];
+              if (!el.parentElement || !el.parentElement.closest('[data-th-iframe-id="' + esc + '"]')) {
+                el.remove();
+              }
+            }
+          } catch {}
+        };
+        window.addEventListener('pagehide', cleanupParentDom, { once: true });
+        jQueryShim = customJQuery;
+      }
+    } catch {}
+  }
+
   if (jQueryShim.fn?.jquery) {
     const nativeReady = jQueryShim.fn.ready;
     jQueryShim.fn.ready = function(fn){
@@ -3466,24 +4141,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       eventOnce: (evt, fn) => registerListener(evt, fn, 'once', owner, id),
       eventMakeFirst: (evt, fn) => registerListener(evt, fn, 'first', owner, id),
       eventMakeLast: (evt, fn) => registerListener(evt, fn, 'last', owner, id),
+      eventClearEvent: (evt) => eventClearEvent(evt, id),
+      eventClearAll: () => eventClearAll(id),
     };
   };
 
-  // Safe in-memory localStorage fallback inside opaque-origin sandbox="allow-scripts" iframes
-  try {
-    window.localStorage.getItem('__tavern_ls_probe__');
-  } catch {
-    const memStore = new Map();
-    const fakeStorage = {
-      getItem: function(k){ return memStore.has(String(k)) ? memStore.get(String(k)) : null; },
-      setItem: function(k, v){ memStore.set(String(k), String(v)); },
-      removeItem: function(k){ memStore.delete(String(k)); },
-      clear: function(){ memStore.clear(); },
-      key: function(i){ return Array.from(memStore.keys())[i] ?? null; },
-      get length(){ return memStore.size; },
-    };
-    try { Object.defineProperty(window, 'localStorage', { value: fakeStorage, configurable: true }); } catch {}
-  }
+  // Safe in-memory localStorage & sessionStorage fallback inside opaque-origin sandbox="allow-scripts" iframes
+  ['localStorage', 'sessionStorage'].forEach(function(storageKey){
+    try {
+      window[storageKey].getItem('__tavern_storage_probe__');
+    } catch {
+      const memStore = new Map();
+      const fakeStorage = {
+        getItem: function(k){ return memStore.has(String(k)) ? memStore.get(String(k)) : null; },
+        setItem: function(k, v){ memStore.set(String(k), String(v)); },
+        removeItem: function(k){ memStore.delete(String(k)); },
+        clear: function(){ memStore.clear(); },
+        key: function(i){ return Array.from(memStore.keys())[i] ?? null; },
+        get length(){ return memStore.size; },
+      };
+      try { Object.defineProperty(window, storageKey, { value: fakeStorage, configurable: true }); } catch {}
+    }
+  });
 
   const tavern_events = eventTypes;
   const iframe_events = ${safeJsonForInlineScript(IFRAME_EVENT_TYPES)};
@@ -3570,11 +4249,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   });
   window.TavernHelper = TavernHelper;
   window.SillyTavern = SillyTavern;
+  window.default_preset = DEFAULT_PRESET;
+  window.getScriptInfo = getScriptInfo;
+  window.replaceScriptInfo = replaceScriptInfo;
+  window.updateScriptButtonsWith = updateScriptButtonsWith;
+  window.getAllEnabledScriptButtons = getAllEnabledScriptButtons;
   if (${opts.helperRuntime ? 'true' : 'false'}) {
     try {
-      if (window.parent && window.parent !== window) {
-        window.parent.TavernHelper = TavernHelper;
-        window.parent.__tavernPresetManager = presetManagerShim;
+      if (HOST_PARENT && HOST_PARENT !== window) {
+        HOST_PARENT.TavernHelper = TavernHelper;
+        HOST_PARENT.__tavernPresetManager = presetManagerShim;
       }
     } catch {}
   }
@@ -3729,7 +4413,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (msg.type === 'tavern:presetMutationResult' && typeof msg.requestId === 'string') {
       const resolve = PENDING_PRESET_MUTATIONS.get(msg.requestId);
-      if (resolve) resolve(Boolean(msg.ok));
+      if (resolve) resolve({ ok: Boolean(msg.ok), preset: msg.preset || null, regexes: Array.isArray(msg.regexes) ? msg.regexes : null });
       return;
     }
     if (msg.type === 'tavern:presetGetResponse' && typeof msg.requestId === 'string') {
@@ -3737,7 +4421,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (resolve) resolve(Boolean(msg.found), msg.preset || null);
       return;
     }
+    if (msg.type === 'tavern:regexGetResponse' && typeof msg.requestId === 'string') {
+      const resolve = PENDING_REGEX_GETS.get(msg.requestId);
+      if (resolve) resolve(Boolean(msg.found), Array.isArray(msg.regexes) ? msg.regexes : []);
+      return;
+    }
     if (msg.type === 'tavern:presetSync') {
+      const prevActive = ACTIVE_PRESET_NAME;
       if (Array.isArray(msg.presetNames)) PRESET_NAMES = msg.presetNames.slice();
       if (typeof msg.activePresetName === 'string') ACTIVE_PRESET_NAME = msg.activePresetName;
       if (msg.activePresetData && typeof msg.activePresetData === 'object') {
@@ -3746,7 +4436,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
       if (Array.isArray(msg.globalRegexes)) REGEX_BUCKETS.global = cloneDeep(msg.globalRegexes);
       if (Array.isArray(msg.presetRegexes)) REGEX_BUCKETS.preset = cloneDeep(msg.presetRegexes);
-      if (Array.isArray(msg.charRegexes)) REGEX_BUCKETS.character = cloneDeep(msg.charRegexes);
+      if (Array.isArray(msg.charRegexes)) {
+        REGEX_BUCKETS.character = cloneDeep(msg.charRegexes);
+        if (CHAR) CHAR_REGEX_CACHE.set(CHAR, cloneDeep(msg.charRegexes));
+      }
+      syncLiveRegexScriptsFromBuckets();
+      if (ACTIVE_PRESET_NAME && ACTIVE_PRESET_NAME !== prevActive) {
+        emitLocal(eventTypes.PRESET_CHANGED, [{ apiId: 'openai', name: ACTIVE_PRESET_NAME }]);
+        emitLocal(eventTypes.OAI_PRESET_CHANGED_AFTER, [{ name: ACTIVE_PRESET_NAME }]);
+      }
       return;
     }
     if (msg.type === 'tavern:worldbookSync') {
@@ -4010,6 +4708,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       document.fonts?.addEventListener('loadingdone', schedulePostH);
     }
     schedulePostH();
+    if (IS_HELPER_RUNTIME) {
+      setTimeout(function(){
+        emitLocal(eventTypes.SETTINGS_LOADED, []);
+        emitLocal(eventTypes.APP_READY, []);
+      }, 0);
+    }
   });
 })();
 </script>`;

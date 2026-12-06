@@ -7,16 +7,37 @@ import { isHelperScriptImportJson } from './tavern-helper-compat.js';
 
 const SAMPLING_KEYS = [
   'temperature',
+  'temp_openai',
   'top_p',
+  'top_p_openai',
   'top_k',
+  'top_k_openai',
   'top_a',
+  'top_a_openai',
   'min_p',
+  'min_p_openai',
   'frequency_penalty',
+  'freq_pen_openai',
   'presence_penalty',
+  'pres_pen_openai',
   'repetition_penalty',
+  'repetition_penalty_openai',
   'openai_max_context',
   'openai_max_tokens',
   'seed',
+  'n',
+  'stream_openai',
+  'squash_system_messages',
+  'reasoning_effort',
+  'show_thoughts',
+  'request_images',
+  'function_calling',
+  'enable_web_search',
+  'image_inlining',
+  'inline_image_quality',
+  'video_inlining',
+  'names_behavior',
+  'wrap_in_quotes',
 ];
 
 function slugifyId(name: string): string {
@@ -67,12 +88,15 @@ export function parsePresetJson(
   const ordered: PresetPromptItem[] = [];
   const seen = new Set<string>();
 
-  const toItem = (p: Record<string, unknown>, enabledOverride?: boolean): PresetPromptItem => {
+  const toItem = (p: Record<string, unknown>, enabledOverride?: boolean, unused?: boolean): PresetPromptItem => {
     const content = typeof p.content === 'string' ? p.content : '';
     const marker = Boolean(p.marker);
     const roleRaw = String(p.role ?? 'system');
     const role: 'system' | 'user' | 'assistant' =
       roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : 'system';
+    const extraObj = p.extra && typeof p.extra === 'object' && !Array.isArray(p.extra)
+      ? { ...(p.extra as Record<string, unknown>) }
+      : undefined;
     return {
       identifier: String(p.identifier ?? ''),
       name: String(p.name ?? p.identifier ?? 'Untitled'),
@@ -85,6 +109,8 @@ export function parsePresetJson(
       injectionOrder: typeof p.injection_order === 'number' ? p.injection_order : 100,
       isSectionHeader: !marker && content.trim().length === 0,
       forbidOverrides: Boolean(p.forbid_overrides),
+      ...(unused ? { unused: true } : {}),
+      ...(extraObj && Object.keys(extraObj).length > 0 ? { extra: extraObj } : {}),
     };
   };
 
@@ -93,15 +119,15 @@ export function parsePresetJson(
     const p = promptMap.get(ident);
     if (!p) continue;
     seen.add(ident);
-    ordered.push(toItem(p, Boolean(entry.enabled)));
+    ordered.push(toItem(p, Boolean(entry.enabled), false));
   }
 
   // Append any prompts not referenced in prompt_order so nothing is lost.
-  // When a prompt_order exists, unreferenced prompts are disabled by default (matching SillyTavern semantics).
+  // When a prompt_order exists, unreferenced prompts belong to `prompts_unused` and stay disabled.
   for (const p of rawPrompts) {
     const ident = typeof p.identifier === 'string' ? p.identifier : '';
     if (!ident || seen.has(ident)) continue;
-    ordered.push(toItem(p, orderEntries.length > 0 ? false : undefined));
+    ordered.push(toItem(p, orderEntries.length > 0 ? false : undefined, orderEntries.length > 0));
   }
 
   // Fallback for legacy / simplified presets without `prompts` array
@@ -165,6 +191,7 @@ export function parsePresetJson(
         trimStrings: Array.isArray(rs.trimStrings) ? rs.trimStrings.map(String) : undefined,
         markdownOnly: Boolean(rs.markdownOnly),
         promptOnly: Boolean(rs.promptOnly),
+        runOnEdit: Boolean(rs.runOnEdit),
         minDepth: typeof rs.minDepth === 'number' ? rs.minDepth : null,
         maxDepth: typeof rs.maxDepth === 'number' ? rs.maxDepth : null,
         substituteRegex: typeof rs.substituteRegex === 'number' ? rs.substituteRegex : 0,
@@ -176,6 +203,24 @@ export function parsePresetJson(
     ext?.tavern_helper ?? ext?.TavernHelper,
     origins,
   );
+
+  // Preserve arbitrary custom extensions keys (and tavern_helper.variables) without duplicating scripts/regex_scripts
+  let preservedExtensions: Record<string, unknown> | undefined;
+  if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
+    const extraExt: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ext)) {
+      if (k === 'regex_scripts' || k === 'tavern_helper' || k === 'TavernHelper') continue;
+      extraExt[k] = v;
+    }
+    const rawTh = ext.tavern_helper ?? ext.TavernHelper;
+    if (rawTh && typeof rawTh === 'object' && !Array.isArray(rawTh)) {
+      const thObj = rawTh as Record<string, unknown>;
+      if (thObj.variables && typeof thObj.variables === 'object' && !Array.isArray(thObj.variables)) {
+        extraExt.tavern_helper = { variables: thObj.variables };
+      }
+    }
+    if (Object.keys(extraExt).length > 0) preservedExtensions = extraExt;
+  }
 
   const samplingMeta: Record<string, unknown> = {};
   for (const key of SAMPLING_KEYS) {
@@ -189,6 +234,7 @@ export function parsePresetJson(
     name,
     prompts: ordered,
     regexScripts,
+    ...(preservedExtensions ? { extensions: preservedExtensions } : {}),
     resourceOrigins: origins.size ? [...origins] : undefined,
     tavernHelperScripts: tavernHelperScripts.length > 0 ? tavernHelperScripts : undefined,
     samplingMeta,

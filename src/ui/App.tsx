@@ -12,6 +12,7 @@ import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './st-popup';
+import { createHostToastr, type HostToastrOptions, type ToastLevel } from './st-host-toast';
 import { isHelperScriptImportJson } from '../core/tavern-helper-compat';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
@@ -26,6 +27,7 @@ import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import {
+  ensureHostJQuery,
   isProseBeautifierScript,
   type SandboxMessageMutator,
   type SandboxMessageOp,
@@ -36,7 +38,10 @@ import {
 } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
+const hostToastr = createHostToastr();
+
 if (typeof window !== 'undefined') {
+  ensureHostJQuery();
   const w = window as unknown as Record<string, unknown>;
   w.__TAVERN_ZOD4__ = zod4;
   w.__TAVERN_LODASH__ = lodash;
@@ -45,6 +50,10 @@ if (typeof window !== 'undefined') {
     parse: jsYaml.load,
     stringify: jsYaml.dump,
   };
+  if (!w._) w._ = lodash;
+  if (!w.z) w.z = zod4;
+  if (!w.YAML) w.YAML = w.__TAVERN_YAML__;
+  if (!w.toastr) w.toastr = hostToastr;
 }
 
 interface EmbeddedLoreEntrySummary {
@@ -306,9 +315,13 @@ export function AppView() {
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
   const [cardFrontend, setCardFrontend] = useState<CardFrontendPayload | null>(null);
+  const [globalFrontend, setGlobalFrontend] = useState<CardFrontendPayload | null>(null);
+  const scriptContentCacheRef = useRef(new Map<string, { content: string; charLength: number }>());
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
+  const globalRuntimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [runtimeReady, setRuntimeReady] = useState(false);
+  const [globalRuntimeReady, setGlobalRuntimeReady] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
   const pendingUserTextRef = useRef<string | null>(null);
   const [buttonOverrides, setButtonOverrides] = useState(() => new Map<string, TavernHelperScriptButton[]>());
@@ -737,10 +750,16 @@ export function AppView() {
     setPendingSend(text);
     try {
       let injectedPrompts: ScriptInjectedPrompt[] = [];
-      if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
+      const runScopedPrep = Boolean(scopedFrontend && scopedFrontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current);
+      const runGlobalPrep = Boolean(globalFrontend && globalFrontend.helperScripts.length > 0 && globalRuntimeReady && globalRuntimeRef.current);
+      if (runScopedPrep || runGlobalPrep) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
         try {
-          injectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
+          const [globalPrompts, scopedPrompts] = await Promise.all([
+            runGlobalPrep && globalRuntimeRef.current ? globalRuntimeRef.current.prepareGeneration(text, 'normal').catch(() => []) : Promise.resolve([]),
+            runScopedPrep && runtimeRef.current ? runtimeRef.current.prepareGeneration(text, 'normal').catch(() => []) : Promise.resolve([]),
+          ]);
+          injectedPrompts = [...globalPrompts, ...scopedPrompts];
         } catch {
           injectedPrompts = [];
         }
@@ -1106,6 +1125,11 @@ export function AppView() {
     (!('presetId' in cardFrontend) || (cardFrontend.presetId ?? null) === (activePreset?.id ?? null))
     ? cardFrontend : null;
   const frontend = loadedFrontend;
+  const scopedFrontend = useMemo<CardFrontendPayload | null>(() => {
+    if (!frontend) return null;
+    const scripts = frontend.helperScripts.filter((s) => s.source !== 'global');
+    return { ...frontend, helperScripts: scripts };
+  }, [frontend]);
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
@@ -1337,8 +1361,23 @@ export function AppView() {
         window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextData }, '*');
       },
       eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+      mainApi: 'openai',
       POPUP_TYPE, POPUP_RESULT, Popup, callGenericPopup,
-      getPresetManager: () => (window as unknown as { __tavernPresetManager?: unknown }).__tavernPresetManager,
+      getPresetManager: () =>
+        (window as unknown as { __tavernPresetManager?: unknown }).__tavernPresetManager ?? {
+          apiId: 'openai',
+          getAllPresets: () => (data?.presets ?? []).map((p) => p.name),
+          getSelectedPresetName: () => activePreset?.name ?? '',
+          getSelectedPreset: () => {
+            const idx = (data?.presets ?? []).findIndex((p) => p.id === activePreset?.id);
+            return idx >= 0 ? idx : undefined;
+          },
+          findPreset: (name: string) => {
+            const idx = (data?.presets ?? []).findIndex((p) => p.name === name);
+            return idx >= 0 ? idx : undefined;
+          },
+          selectPreset: (name: string) => { void handleLoadPreset(name); return true; },
+        },
       ToolManager: toolRegistry.ToolManager,
       registerFunctionTool: toolRegistry.registerFunctionTool,
       unregisterFunctionTool: toolRegistry.unregisterFunctionTool,
@@ -1364,7 +1403,7 @@ export function AppView() {
       POPUP_RESULT,
       Popup,
       callGenericPopup,
-      getPresetManager: () => (window as unknown as { __tavernPresetManager?: unknown }).__tavernPresetManager,
+      getPresetManager: () => contextReader.current().getPresetManager(),
     };
     host.Popup = Popup;
     host.callGenericPopup = callGenericPopup;
@@ -1402,16 +1441,15 @@ export function AppView() {
   }, [cardKey]);
   useEffect(() => { setButtonOverrides(new Map()); }, [enabledHelperSig, data?.config.userName]);
 
-  // Extract enabled SillyTavern `#chat .mes .mes_text` prose-beautifier scripts for FloorRenderer
+  // Extract enabled SillyTavern `#chat .mes .mes_text` prose-beautifier scripts for FloorRenderer (card scripts only)
   const activeProseBeautifierScripts = useMemo(() => {
     return (frontend?.helperScripts ?? []).filter(
-      (s) => s.enabled && isProseBeautifierScript(s.content),
+      (s) => s.enabled && s.source !== 'global' && s.source !== 'preset' && isProseBeautifierScript(s.content),
     );
   }, [frontend]);
 
-  // Auto-load card/preset helper scripts in the background so MVU Zod schemas register automatically.
-  // `hasFrontendHtml` is included because cards with only a status-bar regex still render inline
-  // widgets that need `customExtensions` (`getExtension()`) — not just cards with helper scripts.
+  // Auto-load card/preset/global helper scripts in the background so MVU Zod schemas and preset panels activate automatically.
+  // Reuses cached script contents via `skipScriptIds` so multi-MB global scripts are transferred only once per session.
   useEffect(() => {
     const needsFrontend =
       Boolean(activeCard?.hasHelperScripts) ||
@@ -1419,22 +1457,61 @@ export function AppView() {
       Boolean(activePreset?.helperScripts?.some((s) => s.enabled)) ||
       Boolean(data?.globalHelperScripts?.some((s) => s.enabled));
     if (!needsFrontend || data?.panelPreview) {
-      if (!needsFrontend) setCardFrontend(current => current?.htmlTemplates.length ? null : current);
+      if (!needsFrontend) {
+        setCardFrontend(current => current?.htmlTemplates.length ? null : current);
+        setGlobalFrontend(null);
+      }
       setMvuSchemaCount(0);
       return;
     }
     let cancelled = false;
     const app = appRef.current;
     if (!app) return;
-    callAppTool(app, 'story_app_get_card_frontend', { cardId: activeCard?.id })
+
+    // Only skip script IDs whose charLength still matches the latest bootstrap summary
+    const expectedLengths = new Map<string, number>();
+    for (const summary of [
+      ...(data?.globalHelperScripts ?? []),
+      ...(activePreset?.helperScripts ?? []),
+      ...(activeCard?.helperScripts ?? []),
+    ]) {
+      if (summary.id) expectedLengths.set(summary.id, summary.charLength);
+    }
+    const skipScriptIds: string[] = [];
+    for (const [id, entry] of scriptContentCacheRef.current.entries()) {
+      const expected = expectedLengths.get(id);
+      if (expected !== undefined && expected === entry.charLength) {
+        skipScriptIds.push(id);
+      }
+    }
+
+    callAppTool(app, 'story_app_get_card_frontend', {
+      cardId: activeCard?.id,
+      ...(skipScriptIds.length > 0 ? { skipScriptIds } : {}),
+    })
       .then((res) => {
         if (cancelled || res?.isError) return;
         const sc = res?.structuredContent as CardFrontendPayload | undefined;
         if (sc) {
+          const hydratedScripts = (sc.helperScripts ?? []).map((script) => {
+            if (script.omittedContent && script.id) {
+              const cached = scriptContentCacheRef.current.get(script.id);
+              if (cached) return { ...script, content: cached.content, omittedContent: false };
+            } else if (script.id && typeof script.content === 'string') {
+              scriptContentCacheRef.current.set(script.id, {
+                content: script.content,
+                charLength: script.content.length,
+              });
+            }
+            return script;
+          });
+          const hydratedPayload: CardFrontendPayload = { ...sc, helperScripts: hydratedScripts };
           if (sc.activePresetName && sc.activePresetData) {
             presetCacheRef.current.set(sc.activePresetName, sc.activePresetData);
           }
-          setCardFrontend(sc);
+          setCardFrontend(hydratedPayload);
+          const globalScripts = hydratedScripts.filter((s) => s.source === 'global');
+          setGlobalFrontend(globalScripts.length > 0 ? { ...hydratedPayload, helperScripts: globalScripts } : null);
         }
       })
       .catch(() => {
@@ -1452,7 +1529,8 @@ export function AppView() {
       presetRefreshTimerRef.current = null;
       const app = appRef.current;
       if (!app) return;
-      void callAppTool(app, 'story_app_bootstrap', {})
+      void presetWriteQueueRef.current
+        .then(() => callAppTool(app, 'story_app_bootstrap', {}))
         .then((res) => {
           if (res?.isError) return;
           const sc = res?.structuredContent as BootstrapData | undefined;
@@ -1470,10 +1548,22 @@ export function AppView() {
     };
   }, []);
 
+  const broadcastPresetSync = useCallback((patch: {
+    presetNames?: string[];
+    activePresetName?: string;
+    activePresetData?: Record<string, unknown> | null;
+    globalRegexes?: Record<string, unknown>[];
+    presetRegexes?: Record<string, unknown>[];
+    charRegexes?: Record<string, unknown>[];
+  }) => {
+    broadcastScopedVars({ type: 'tavern:presetSync', ...patch });
+  }, [broadcastScopedVars]);
+
   const handleGetPreset = useCallback(async (name: string) => {
     const app = appRef.current;
     if (!app) return { found: false, preset: null };
     try {
+      await presetWriteQueueRef.current;
       const res = await callAppTool(app, 'story_app_get_preset_full', { name });
       if (res?.isError) return { found: false, preset: null };
       const sc = res?.structuredContent as { found?: boolean; name?: string; preset?: Record<string, unknown> | null } | undefined;
@@ -1489,23 +1579,43 @@ export function AppView() {
 
   const handleReplacePreset = useCallback((name: string, preset: Record<string, unknown>, createIfMissing?: boolean) => {
     const app = appRef.current;
-    if (!app || readOnly) return Promise.resolve(false);
+    if (!app || readOnly) return Promise.resolve({ ok: false, preset: null as Record<string, unknown> | null });
     const task = presetWriteQueueRef.current.then(async () => {
-      const res = await callAppTool(app, 'story_app_replace_preset', {
-        name,
-        preset,
-        createIfMissing: Boolean(createIfMissing),
-        receiptOnly: true,
-      });
-      if (res?.isError) return false;
-      const sc = res?.structuredContent as { ok?: boolean; changed?: boolean; name?: string } | undefined;
-      if (sc?.name) presetCacheRef.current.set(sc.name, preset);
+      const serialized = JSON.stringify(preset);
+      let args: Record<string, unknown>;
+      if (serialized.length > 380_000) {
+        const staged = await stageUploadText(serialized, `预设 ${name}`);
+        args = { name, ...staged, createIfMissing: Boolean(createIfMissing), receiptOnly: true };
+      } else {
+        args = { name, preset, createIfMissing: Boolean(createIfMissing), receiptOnly: true };
+      }
+      const res = await callAppTool(app, 'story_app_replace_preset', args);
+      if (res?.isError) return { ok: false, preset: null };
+      const sc = res?.structuredContent as {
+        ok?: boolean;
+        changed?: boolean;
+        name?: string;
+        preset?: Record<string, unknown> | null;
+      } | undefined;
+      const canonical = sc?.preset ?? null;
+      if (sc?.name && canonical) {
+        presetCacheRef.current.set(sc.name, canonical);
+        const isActive = name === 'in_use' || sc.name === activePreset?.name;
+        if (isActive) {
+          const ext = canonical.extensions as Record<string, unknown> | undefined;
+          broadcastPresetSync({
+            activePresetName: sc.name,
+            activePresetData: canonical,
+            ...(Array.isArray(ext?.regex_scripts) ? { presetRegexes: ext.regex_scripts as Record<string, unknown>[] } : {}),
+          });
+        }
+      }
       if (sc?.changed) schedulePresetBootstrapRefresh();
-      return Boolean(sc?.ok);
-    }, () => false);
-    presetWriteQueueRef.current = task.catch(() => false);
+      return { ok: Boolean(sc?.ok), preset: canonical };
+    }, () => ({ ok: false, preset: null }));
+    presetWriteQueueRef.current = task.catch(() => ({ ok: false, preset: null }));
     return task;
-  }, [readOnly, schedulePresetBootstrapRefresh]);
+  }, [readOnly, activePreset?.name, broadcastPresetSync, schedulePresetBootstrapRefresh]);
 
   const handleLoadPreset = useCallback((name: string) => {
     const app = appRef.current;
@@ -1516,13 +1626,25 @@ export function AppView() {
       const sc = res?.structuredContent as BootstrapData | { ok?: boolean } | undefined;
       if (sc && 'config' in sc && sc.config) {
         setData(sc);
+        const fullRes = await callAppTool(app, 'story_app_get_preset_full', { name: 'in_use' });
+        const fullSc = fullRes?.structuredContent as { found?: boolean; name?: string; preset?: Record<string, unknown> | null } | undefined;
+        if (fullSc?.found && fullSc.preset) {
+          if (fullSc.name) presetCacheRef.current.set(fullSc.name, fullSc.preset);
+          const ext = fullSc.preset.extensions as Record<string, unknown> | undefined;
+          broadcastPresetSync({
+            presetNames: sc.presets.map((p) => p.name),
+            activePresetName: fullSc.name ?? name,
+            activePresetData: fullSc.preset,
+            ...(Array.isArray(ext?.regex_scripts) ? { presetRegexes: ext.regex_scripts as Record<string, unknown>[] } : {}),
+          });
+        }
         return true;
       }
       return Boolean((sc as { ok?: boolean } | undefined)?.ok);
     }, () => false);
     presetWriteQueueRef.current = task.catch(() => false);
     return task;
-  }, [readOnly]);
+  }, [readOnly, broadcastPresetSync]);
 
   const handleDeletePreset = useCallback((name: string) => {
     const app = appRef.current;
@@ -1533,13 +1655,16 @@ export function AppView() {
       const sc = res?.structuredContent as { ok?: boolean; deleted?: boolean } | undefined;
       if (sc?.deleted) {
         presetCacheRef.current.delete(name);
+        broadcastPresetSync({
+          presetNames: (data?.presets ?? []).map((p) => p.name).filter((n) => n !== name),
+        });
         schedulePresetBootstrapRefresh();
       }
       return Boolean(sc?.deleted);
     }, () => false);
     presetWriteQueueRef.current = task.catch(() => false);
     return task;
-  }, [readOnly, schedulePresetBootstrapRefresh]);
+  }, [readOnly, data?.presets, broadcastPresetSync, schedulePresetBootstrapRefresh]);
 
   const handleRenamePreset = useCallback((name: string, newName: string) => {
     const app = appRef.current;
@@ -1554,18 +1679,36 @@ export function AppView() {
           presetCacheRef.current.delete(name);
           presetCacheRef.current.set(newName, cached);
         }
+        broadcastPresetSync({
+          presetNames: (data?.presets ?? []).map((p) => (p.name === name ? newName : p.name)),
+          ...(activePreset?.name === name ? { activePresetName: newName } : {}),
+        });
         schedulePresetBootstrapRefresh();
       }
       return Boolean(sc?.ok);
     }, () => false);
     presetWriteQueueRef.current = task.catch(() => false);
     return task;
-  }, [readOnly, schedulePresetBootstrapRefresh]);
+  }, [readOnly, data?.presets, activePreset?.name, broadcastPresetSync, schedulePresetBootstrapRefresh]);
+
+  const handleGetRegexes = useCallback(async (scope: 'global' | 'preset' | 'character', targetName?: string) => {
+    const app = appRef.current;
+    if (!app) return { found: false, regexes: [] as Record<string, unknown>[] };
+    try {
+      await presetWriteQueueRef.current;
+      const res = await callAppTool(app, 'story_app_get_regexes', { scope, targetName });
+      if (res?.isError) return { found: false, regexes: [] };
+      const sc = res?.structuredContent as { found?: boolean; regexes?: Record<string, unknown>[] } | undefined;
+      return { found: Boolean(sc?.found), regexes: Array.isArray(sc?.regexes) ? sc.regexes : [] };
+    } catch {
+      return { found: false, regexes: [] };
+    }
+  }, []);
 
   const handleReplaceRegexes = useCallback(
     (scope: 'global' | 'preset' | 'character', regexes: Record<string, unknown>[], targetName?: string) => {
       const app = appRef.current;
-      if (!app || readOnly) return Promise.resolve(false);
+      if (!app || readOnly) return Promise.resolve({ ok: false, regexes: undefined as Record<string, unknown>[] | undefined });
       const task = presetWriteQueueRef.current.then(async () => {
         const res = await callAppTool(app, 'story_app_replace_regexes', {
           scope,
@@ -1573,16 +1716,35 @@ export function AppView() {
           regexes,
           receiptOnly: true,
         });
-        if (res?.isError) return false;
-        const sc = res?.structuredContent as { ok?: boolean; changed?: boolean } | undefined;
+        if (res?.isError) return { ok: false, regexes: undefined };
+        const sc = res?.structuredContent as { ok?: boolean; changed?: boolean; regexes?: Record<string, unknown>[] } | undefined;
+        const normalized = Array.isArray(sc?.regexes) ? sc.regexes : regexes;
+        if (sc?.ok) {
+          if (scope === 'global') broadcastPresetSync({ globalRegexes: normalized });
+          else if (scope === 'preset' && (!targetName || targetName === 'in_use' || targetName === activePreset?.name)) {
+            broadcastPresetSync({ presetRegexes: normalized });
+          } else if (scope === 'character' && (!targetName || targetName === 'current' || targetName === activeCard?.name)) {
+            broadcastPresetSync({ charRegexes: normalized });
+          }
+        }
         if (sc?.changed) schedulePresetBootstrapRefresh();
-        return Boolean(sc?.ok);
-      }, () => false);
-      presetWriteQueueRef.current = task.catch(() => false);
+        return { ok: Boolean(sc?.ok), regexes: normalized };
+      }, () => ({ ok: false, regexes: undefined }));
+      presetWriteQueueRef.current = task.catch(() => ({ ok: false, regexes: undefined }));
       return task;
     },
-    [readOnly, schedulePresetBootstrapRefresh],
+    [readOnly, activePreset?.name, activeCard?.name, broadcastPresetSync, schedulePresetBootstrapRefresh],
   );
+
+  const handleHostToast = useCallback((level: ToastLevel, text: string, title?: string, options?: HostToastrOptions) => {
+    hostToastr[level](text, title, options);
+  }, []);
+  const handleHostToastClear = useCallback(() => {
+    hostToastr.clear();
+  }, []);
+  const handleRuntimeSelectGreeting = useCallback((targetIdx: number) => {
+    void callTool('story_app_select_greeting', { index: targetIdx });
+  }, [callTool]);
 
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
@@ -2217,12 +2379,53 @@ export function AppView() {
           <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
         </dialog>
       )}
+      <div id="extensions_settings" style={{ display: 'none' }} />
+      <div id="extensions_settings2" style={{ display: 'none' }} />
+      <MvuZodRuntimeHost
+        ref={globalRuntimeRef}
+        scopeMode="global"
+        onNotice={setHelperNotice}
+        onToast={handleHostToast}
+        onToastClear={handleHostToastClear}
+        onSendSlashOrMessage={(txt) => void sendTextToChat(txt)}
+        onSelectGreeting={handleRuntimeSelectGreeting}
+        runtimeRevision={runtimeRevision}
+        onReadyChange={setGlobalRuntimeReady}
+        frontend={globalFrontend}
+        onScriptButtonsSync={handleButtonsSync}
+        onApiProxy={handleApiProxy}
+        onExportFile={handleExportFile}
+        statData={data.statData ?? {}}
+        scopedVariables={activeScopedVars}
+        userName={data.config.userName || 'User'}
+        chatSlot={data.activeChatSlot}
+        activeGreetingIndex={greetingIndex}
+        storyTurns={turnsWithCachedStat}
+        regexScripts={data.activeDisplayRegexScripts ?? []}
+        onUpdateStatData={handleSilentStatUpdate}
+        onGetWorldbook={handleGetWorldbook}
+        onReplaceWorldbook={handleReplaceWorldbook}
+        onGetPreset={handleGetPreset}
+        onReplacePreset={handleReplacePreset}
+        onLoadPreset={handleLoadPreset}
+        onDeletePreset={handleDeletePreset}
+        onRenamePreset={handleRenamePreset}
+        onGetRegexes={handleGetRegexes}
+        onReplaceRegexes={handleReplaceRegexes}
+        onMutateMessages={readOnly ? undefined : handleMutateMessages}
+        onScriptError={handleScriptError}
+      />
       <MvuZodRuntimeHost
         ref={runtimeRef}
+        scopeMode="scoped"
         onNotice={setHelperNotice}
+        onToast={handleHostToast}
+        onToastClear={handleHostToastClear}
+        onSendSlashOrMessage={(txt) => void sendTextToChat(txt)}
+        onSelectGreeting={handleRuntimeSelectGreeting}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
-        frontend={needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend}
+        frontend={needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : scopedFrontend}
         onScriptButtonsSync={handleButtonsSync}
         onApiProxy={handleApiProxy}
         onExportFile={handleExportFile}
@@ -2242,6 +2445,7 @@ export function AppView() {
         onLoadPreset={handleLoadPreset}
         onDeletePreset={handleDeletePreset}
         onRenamePreset={handleRenamePreset}
+        onGetRegexes={handleGetRegexes}
         onReplaceRegexes={handleReplaceRegexes}
         onMutateMessages={readOnly ? undefined : handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
@@ -2262,6 +2466,38 @@ export function AppView() {
           <span className="badge">{data.config.enabled ? 'RP 运行中' : '已暂停'}</span>
         </div>
         <div className="row" style={{ gap: 4 }}>
+          <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+            <button
+              id="extensionsMenuButton"
+              type="button"
+              className="btn btn-xs"
+              title="扩展菜单（SillyTavern #extensionsMenu 常驻挂载点）"
+              onClick={() => setShowExtMenu((v) => !v)}
+            >
+              🪄 扩展
+            </button>
+            <div
+              id="extensionsMenu"
+              style={{
+                display: showExtMenu ? 'flex' : 'none',
+                flexDirection: 'column',
+                gap: 4,
+                position: 'absolute',
+                top: '100%',
+                right: 0,
+                marginTop: 6,
+                minWidth: 200,
+                maxHeight: 320,
+                overflowY: 'auto',
+                padding: 6,
+                zIndex: 9500,
+                background: 'var(--bg-card, #1b1b22)',
+                border: '1px solid var(--border, #343444)',
+                borderRadius: 6,
+                boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+              }}
+            />
+          </div>
           {readOnly && newestTurnId && frontend?.helperScripts.some(script => script.enabled) && (
             <button className="btn btn-xs" disabled={!runtimeReady || Boolean(data.statBeforePreview)}
               title="让当前助手用本楼数据结算一次，仅在此阅读器预览"
@@ -2700,44 +2936,16 @@ export function AppView() {
 
           <div className="composer-dock">
             <div className="script-shortcuts">
-              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
-                <button
-                  id="extensionsMenuButton"
-                  type="button"
-                  className="btn btn-xs"
-                  title="扩展菜单（SillyTavern #extensionsMenu 兼容挂载点）"
-                  onClick={() => setShowExtMenu((v) => !v)}
-                >
-                  🪄 扩展
-                </button>
-                <div
-                  id="extensionsMenu"
-                  style={{
-                    display: showExtMenu ? 'flex' : 'none',
-                    flexDirection: 'column',
-                    gap: 4,
-                    position: 'absolute',
-                    bottom: '100%',
-                    left: 0,
-                    marginBottom: 6,
-                    minWidth: 180,
-                    maxHeight: 260,
-                    overflowY: 'auto',
-                    padding: 6,
-                    zIndex: 9000,
-                    background: 'var(--bg-card, #1b1b22)',
-                    border: '1px solid var(--border, #343444)',
-                    borderRadius: 6,
-                    boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
-                  }}
-                />
-              </div>
-              {frontend?.helperScripts.flatMap(script => {
-                if (!script.enabled || script.button?.enabled === false || !script.id) return [];
+              {[...(globalFrontend?.helperScripts ?? []), ...(scopedFrontend?.helperScripts ?? [])].flatMap(script => {
+                if (!script.enabled || !script.id) return [];
                 const id = script.id;
-                return (buttonOverrides.get(id) ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
-                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!runtimeReady}
-                    onClick={() => runtimeRef.current?.clickButton(id, button.name)}>
+                const overridden = buttonOverrides.get(id);
+                if (!overridden && script.button?.enabled === false) return [];
+                const isGlobal = script.source === 'global';
+                const ready = isGlobal ? globalRuntimeReady : runtimeReady;
+                return (overridden ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
+                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!ready}
+                    onClick={() => (isGlobal ? globalRuntimeRef : runtimeRef).current?.clickButton(id, button.name)}>
                     {button.name}
                   </button>
                 ));

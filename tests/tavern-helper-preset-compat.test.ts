@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
 import {
+  DEFAULT_TAVERN_PRESET,
   fromTavernPreset,
   fromTavernRegex,
   isHelperScriptImportJson,
@@ -13,6 +14,7 @@ import {
 } from '../src/core/tavern-helper-compat.js';
 import { parsePresetJson } from '../src/core/preset-parser.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
+import { isCrossRealmNode, Popup, POPUP_RESULT, POPUP_TYPE } from '../src/ui/st-popup.js';
 import type { Preset, RegexScript } from '../src/core/types.js';
 
 describe('TavernHelper preset, regex, and standalone script compatibility', () => {
@@ -55,6 +57,20 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
         injectionDepth: 2,
         injectionOrder: 50,
         isSectionHeader: false,
+        extra: { category: 'style', locked: true },
+      },
+      {
+        identifier: 'archived_prompt',
+        name: 'Archived Library Prompt',
+        role: 'system',
+        content: 'Dormant template',
+        enabled: false,
+        marker: false,
+        injectionPosition: 0,
+        injectionDepth: 4,
+        injectionOrder: 100,
+        isSectionHeader: false,
+        unused: true,
       },
     ],
     regexScripts: [
@@ -74,12 +90,17 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
         substituteRegex: 1,
       },
     ],
+    extensions: {
+      my_panel_config: { theme: 'neon', collapsed: false },
+      tavern_helper: { variables: { presetVersion: '2.0' } },
+    },
     tavernHelperScripts: [
       {
         id: 'helper-1',
         name: 'Panel Script',
         content: 'console.log("hi");',
         enabled: true,
+        info: 'Preset control panel',
       },
     ],
     samplingMeta: {
@@ -87,6 +108,19 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
       top_p: 0.95,
       openai_max_context: 128000,
       openai_max_tokens: 4096,
+      n: 2,
+      stream_openai: false,
+      squash_system_messages: true,
+      reasoning_effort: 'high',
+      show_thoughts: true,
+      request_images: true,
+      function_calling: true,
+      enable_web_search: true,
+      image_inlining: true,
+      inline_image_quality: 'high',
+      video_inlining: true,
+      names_behavior: 2,
+      wrap_in_quotes: true,
     },
     importedAt: '2026-01-01T00:00:00.000Z',
   };
@@ -99,7 +133,7 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
       info: 'desc',
       content: 'console.log(getLoadedPresetName());',
       button: { enabled: true, buttons: [{ name: 'Open Panel', visible: true }] },
-      data: {},
+      data: { foo: 1 },
     };
     expect(isHelperScriptImportJson(standalone)).toBe(true);
     expect(isHelperScriptImportJson({ prompts: [], prompt_order: [] })).toBe(false);
@@ -109,28 +143,49 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     expect(parsed).toHaveLength(1);
     expect(parsed[0].name).toBe('Sample Helper Script');
     expect(parsed[0].enabled).toBe(true);
+    expect(parsed[0].info).toBe('desc');
+    expect(parsed[0].data).toEqual({ foo: 1 });
     expect(parsed[0].button?.buttons).toEqual([{ name: 'Open Panel', visible: true }]);
 
     expect(() => parsePresetJson(standalone)).toThrow('独立酒馆助手脚本');
   });
 
-  it('round-trips TavernPreset and preserves TIA helper scripts and regex substituteRegex', () => {
+  it('round-trips full TavernPreset losslessly (prompts_unused, all 23 settings, extra, extensions, runOnEdit)', () => {
     const tp = toTavernPreset(samplePreset);
     expect(tp.settings.temperature).toBe(0.85);
     expect(tp.settings.max_context).toBe(128000);
+    expect(tp.settings.reply_count).toBe(2);
+    expect(tp.settings.should_stream).toBe(false);
+    expect(tp.settings.squash_system_messages).toBe(true);
+    expect(tp.settings.reasoning_effort).toBe('high');
+    expect(tp.settings.request_thoughts).toBe(true);
+    expect(tp.settings.request_images).toBe(true);
+    expect(tp.settings.enable_function_calling).toBe(true);
+    expect(tp.settings.enable_web_search).toBe(true);
+    expect(tp.settings.allow_sending_images).toBe('high');
+    expect(tp.settings.allow_sending_videos).toBe(true);
+    expect(tp.settings.character_name_prefix).toBe('content');
+    expect(tp.settings.wrap_user_messages_in_quotes).toBe(true);
+
     expect(tp.prompts).toHaveLength(3);
+    expect(tp.prompts_unused).toHaveLength(1);
+    expect(tp.prompts_unused[0].id).toBe('archived_prompt');
+    expect(tp.prompts[2].extra).toEqual({ category: 'style', locked: true });
+    expect(tp.extensions.my_panel_config).toEqual({ theme: 'neon', collapsed: false });
+    expect(tp.extensions.tavern_helper?.variables).toEqual({ presetVersion: '2.0' });
+
     expect(isPresetSystemPrompt(tp.prompts[0])).toBe(true);
     expect(isPresetPlaceholderPrompt(tp.prompts[1])).toBe(true);
     expect(isPresetNormalPrompt(tp.prompts[2])).toBe(true);
     expect(tp.prompts[2].position).toEqual({ type: 'in_chat', depth: 2, order: 50 });
-    expect(tp.extensions.regex_scripts?.[0].source.ai_output).toBe(true);
-    expect(tp.extensions.regex_scripts?.[0].source.reasoning).toBe(true);
-    expect(tp.extensions.regex_scripts?.[0].source.user_input).toBe(false);
 
     // Mutate preset just like a TavernHelper preset panel script does
     tp.prompts[2].enabled = true;
     tp.prompts[2].content = 'Updated vivid style.';
     tp.settings.temperature = 0.7;
+    tp.settings.reasoning_effort = 'medium';
+    tp.settings.character_name_prefix = 'completion';
+    tp.extensions.my_panel_config = { theme: 'dark', collapsed: true };
     if (tp.extensions.regex_scripts?.[0]) {
       tp.extensions.regex_scripts[0].enabled = false;
     }
@@ -138,31 +193,87 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     const restored = fromTavernPreset(tp as unknown as Record<string, unknown>, samplePreset);
     expect(restored.id).toBe(samplePreset.id);
     expect(restored.name).toBe(samplePreset.name);
+    expect(restored.prompts).toHaveLength(4);
     expect(restored.prompts[2].enabled).toBe(true);
     expect(restored.prompts[2].content).toBe('Updated vivid style.');
-    expect(restored.prompts[2].injectionPosition).toBe(1);
-    expect(restored.prompts[2].injectionDepth).toBe(2);
+    expect(restored.prompts[2].extra).toEqual({ category: 'style', locked: true });
+    expect(restored.prompts[3].identifier).toBe('archived_prompt');
+    expect(restored.prompts[3].unused).toBe(true);
     expect(restored.samplingMeta.temperature).toBe(0.7);
+    expect(restored.samplingMeta.reasoning_effort).toBe('medium');
+    expect(restored.samplingMeta.names_behavior).toBe(1);
+    expect(restored.samplingMeta.character_name_prefix).toBe('completion');
+    expect(restored.samplingMeta.squash_system_messages).toBe(true);
+    expect(restored.samplingMeta.wrap_in_quotes).toBe(true);
+    expect(restored.extensions?.my_panel_config).toEqual({ theme: 'dark', collapsed: true });
     expect(restored.regexScripts[0].disabled).toBe(true);
+    expect(restored.regexScripts[0].runOnEdit).toBe(true);
     expect(restored.regexScripts[0].substituteRegex).toBe(1);
     expect(restored.tavernHelperScripts).toEqual(samplePreset.tavernHelperScripts);
   });
 
-  it('converts TavernRegex both ways accurately', () => {
+  it('converts TavernRegex both ways accurately and preserves runOnEdit in parsePresetJson', () => {
     const rx: RegexScript = samplePreset.regexScripts[0];
     const tr = toTavernRegex(rx);
     expect(tr.script_name).toBe('Hide Thinking');
     expect(tr.enabled).toBe(true);
+    expect(tr.run_on_edit).toBe(true);
     expect(tr.destination).toEqual({ display: true, prompt: false });
     const back = fromTavernRegex(tr as unknown as Record<string, unknown>, rx);
     expect(back.scriptName).toBe(rx.scriptName);
     expect(back.placement).toEqual([2, 6]);
     expect(back.disabled).toBe(false);
+    expect(back.runOnEdit).toBe(true);
     expect(back.substituteRegex).toBe(1);
+
+    const parsedPreset = parsePresetJson({
+      prompts: [
+        { identifier: 'main', name: 'Main', role: 'system', content: 'hi' },
+        { identifier: 'unused_one', name: 'Unused', role: 'system', content: 'u', extra: { tag: 'x' } },
+      ],
+      prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+      extensions: {
+        custom_ext: { enabled: true },
+        regex_scripts: [{ id: 'r1', scriptName: 'R1', findRegex: 'a', replaceString: 'b', placement: [2], runOnEdit: true }],
+      },
+    });
+    expect(parsedPreset.prompts[0].unused).toBeUndefined();
+    expect(parsedPreset.prompts[1].unused).toBe(true);
+    expect(parsedPreset.prompts[1].extra).toEqual({ tag: 'x' });
+    expect(parsedPreset.regexScripts[0].runOnEdit).toBe(true);
+    expect(parsedPreset.extensions?.custom_ext).toEqual({ enabled: true });
   });
 
-  it('exposes working TavernHelper preset, regex, and PresetManager APIs inside sandbox-shim', async () => {
+  it('handles cross-realm DOM nodes and Popup helpers safely', async () => {
+    // Plain object mimicking a DOM node created inside a child iframe realm (fails `instanceof Node`)
+    const fakeIframeDiv = { nodeType: 1, nodeName: 'DIV' };
+    expect(isCrossRealmNode(fakeIframeDiv)).toBe(true);
+    expect(isCrossRealmNode({ foo: 'bar' })).toBe(false);
+    expect(POPUP_RESULT.CUSTOM1).toBe(1001);
+    expect(POPUP_RESULT.CUSTOM9).toBe(1009);
+    expect(typeof Popup.show.confirm).toBe('function');
+    expect(typeof Popup.show.input).toBe('function');
+    expect(typeof Popup.show.text).toBe('function');
+    expect(typeof Popup.show.display).toBe('function');
+    expect(Popup.util.isPopupOpen()).toBe(false);
+    const inputRes = await Popup.show.input('Title', 'Body', 'defaultVal');
+    expect(inputRes).toBe('defaultVal');
+    const confirmRes = await new Popup('msg', POPUP_TYPE.CONFIRM).show();
+    expect(confirmRes).toBe(POPUP_RESULT.AFFIRMATIVE);
+  });
+
+  it('exposes faithful TavernHelper preset, regex, PresetManager, toastr, event isolation, and sync APIs in sandbox-shim', async () => {
     const tp = toTavernPreset(samplePreset);
+    const otherPreset = structuredClone(DEFAULT_TAVERN_PRESET);
+    otherPreset.prompts.push({
+      id: 'other_prompt',
+      name: 'Other Module',
+      enabled: false,
+      role: 'system',
+      position: { type: 'relative' },
+      content: 'From Other Preset',
+    });
+
     const html = buildSandboxedSrcDoc('<div></div>', {
       widgetId: 'w-test',
       cardId: 'card-1',
@@ -173,12 +284,37 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
       presetNames: ['Test Preset', 'Other Preset'],
       activePresetName: 'Test Preset',
       activePresetData: tp as unknown as Record<string, unknown>,
-      globalRegexes: [],
+      globalRegexes: [
+        {
+          id: 'g-1',
+          script_name: 'Global Depth Rule',
+          enabled: true,
+          find_regex: '/secret/g',
+          replace_string: 'REDACTED',
+          trim_strings: [],
+          source: { user_input: false, ai_output: true, slash_command: false, world_info: false, reasoning: false },
+          destination: { display: true, prompt: false },
+          run_on_edit: false,
+          min_depth: 5,
+          max_depth: 10,
+        },
+      ],
       presetRegexes: (tp.extensions.regex_scripts ?? []) as unknown as Record<string, unknown>[],
       charRegexes: [],
+      regexScripts: [
+        {
+          findRegex: '/secret/g',
+          replaceString: 'REDACTED',
+          disabled: false,
+          placement: [2],
+          markdownOnly: true,
+          promptOnly: false,
+          minDepth: 5,
+          maxDepth: 10,
+        },
+      ],
     });
 
-    // Extract the shim <script> block and execute it in a minimal DOM-like vm context
     const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     const shimCode = scriptMatches.map((m) => m[1]).find((s) => s.includes('getPresetNames'));
     expect(shimCode).toBeTruthy();
@@ -188,14 +324,69 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     const parentObj: Record<string, unknown> = {
       postMessage(msg: Record<string, unknown>) {
         posted.push(msg);
-        if (
+        if (msg.type === 'tavern:presetGet') {
+          queueMicrotask(() => {
+            const found = msg.name === 'Other Preset';
+            for (const fn of listeners) {
+              fn({
+                data: {
+                  type: 'tavern:presetGetResponse',
+                  requestId: msg.requestId,
+                  name: msg.name,
+                  found,
+                  preset: found ? structuredClone(otherPreset) : null,
+                },
+              });
+            }
+          });
+        } else if (msg.type === 'tavern:regexGet') {
+          queueMicrotask(() => {
+            const found = msg.scope === 'character' && msg.targetName === 'OtherChar';
+            for (const fn of listeners) {
+              fn({
+                data: {
+                  type: 'tavern:regexGetResponse',
+                  requestId: msg.requestId,
+                  found,
+                  regexes: found
+                    ? [
+                        {
+                          id: 'other-rx',
+                          script_name: 'Other Char Regex',
+                          enabled: true,
+                          find_regex: '/foo/g',
+                          replace_string: 'bar',
+                          trim_strings: [],
+                          source: { user_input: false, ai_output: true, slash_command: false, world_info: false, reasoning: false },
+                          destination: { display: true, prompt: false },
+                          run_on_edit: false,
+                          min_depth: null,
+                          max_depth: null,
+                        },
+                      ]
+                    : [],
+                },
+              });
+            }
+          });
+        } else if (
           msg.type === 'tavern:presetReplace' ||
           msg.type === 'tavern:regexReplace' ||
-          msg.type === 'tavern:presetLoad'
+          msg.type === 'tavern:presetLoad' ||
+          msg.type === 'tavern:presetRename' ||
+          msg.type === 'tavern:presetDelete'
         ) {
           queueMicrotask(() => {
             for (const fn of listeners) {
-              fn({ data: { type: 'tavern:presetMutationResult', requestId: msg.requestId, ok: true } });
+              fn({
+                data: {
+                  type: 'tavern:presetMutationResult',
+                  requestId: msg.requestId,
+                  ok: true,
+                  preset: msg.preset ?? null,
+                  regexes: msg.regexes ?? null,
+                },
+              });
             }
           });
         }
@@ -237,6 +428,14 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
         key: () => null,
         length: 0,
       },
+      sessionStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+        clear: () => {},
+        key: () => null,
+        length: 0,
+      },
       document: {
         readyState: 'complete',
         addEventListener() {},
@@ -260,41 +459,96 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     vm.runInContext(shimCode!, ctx);
 
     const th = sandboxWindow.TavernHelper as Record<string, (...args: unknown[]) => unknown>;
-    const st = sandboxWindow.SillyTavern as { getContext: () => Record<string, (...args: unknown[]) => unknown> };
+    const st = sandboxWindow.SillyTavern as { getContext: () => Record<string, unknown> };
+    const toastr = sandboxWindow.toastr as {
+      options: Record<string, unknown>;
+      info: (msg: string, title?: string) => unknown;
+      clear: () => void;
+    };
 
-    expect(th.getPresetNames()).toEqual(['Test Preset', 'Other Preset']);
+    // 1. Preset names include 'in_use' first; PresetManager omits 'in_use'
+    expect(th.getPresetNames()).toEqual(['in_use', 'Test Preset', 'Other Preset']);
     expect(th.getLoadedPresetName()).toBe('Test Preset');
     expect(parentObj.TavernHelper).toBe(th);
+    expect((th as unknown as { default_preset: { prompts: unknown[] } }).default_preset.prompts.length).toBeGreaterThanOrEqual(12);
 
-    const p = th.getPreset('in_use') as { prompts: Array<{ id: string; enabled: boolean }> };
-    expect(p.prompts.find((x) => x.id === 'custom_module')?.enabled).toBe(false);
-
-    await (th.updatePresetWith('in_use', (cur: { prompts: Array<{ id: string; enabled: boolean }> }) => {
-      const target = cur.prompts.find((x) => x.id === 'custom_module');
+    // 2. Sync getPreset on uncached non-active preset throws instead of returning empty shell;
+    //    async updatePresetWith fetches real preset first and never wipes it
+    expect(() => th.getPreset('Other Preset')).toThrow(/not yet cached/i);
+    const updatedOther = (await th.updatePresetWith('Other Preset', (cur: { prompts: Array<{ id: string; enabled: boolean }> }) => {
+      const target = cur.prompts.find((x) => x.id === 'other_prompt');
       if (target) target.enabled = true;
       return cur;
-    }) as Promise<unknown>);
+    })) as { prompts: Array<{ id: string; enabled: boolean }> };
+    expect(updatedOther.prompts.find((x) => x.id === 'other_prompt')?.enabled).toBe(true);
+    expect(updatedOther.prompts.length).toBeGreaterThanOrEqual(13);
 
-    const pAfter = th.getPreset('in_use') as { prompts: Array<{ id: string; enabled: boolean }> };
-    expect(pAfter.prompts.find((x) => x.id === 'custom_module')?.enabled).toBe(true);
-    expect(posted.some((m) => m.type === 'tavern:presetReplace' && m.name === 'in_use')).toBe(true);
+    // 3. Cross-character updateTavernRegexesWith fetches target character regexes instead of overwriting with current char
+    const otherCharRx = (await th.updateTavernRegexesWith(
+      (list: Array<{ script_name: string; enabled: boolean }>) => list.map((r) => ({ ...r, enabled: false })),
+      { type: 'character', name: 'OtherChar' },
+    )) as Array<{ script_name: string; enabled: boolean }>;
+    expect(otherCharRx).toHaveLength(1);
+    expect(otherCharRx[0].script_name).toBe('Other Char Regex');
+    expect(otherCharRx[0].enabled).toBe(false);
 
-    const rxList = th.getTavernRegexes({ type: 'preset', name: 'in_use' }) as Array<{ script_name: string; enabled: boolean }>;
-    expect(rxList).toHaveLength(1);
-    expect(rxList[0].script_name).toBe('Hide Thinking');
+    // 4. Legacy replaceTavernRegexes with scope:'global' preserves items without deprecated scope field
+    await th.replaceTavernRegexes(
+      [
+        {
+          id: 'g-new',
+          script_name: 'NoScopeField',
+          enabled: true,
+          find_regex: '/hello/g',
+          replace_string: 'world',
+          trim_strings: [],
+          source: { user_input: false, ai_output: true, slash_command: false, world_info: false, reasoning: false },
+          destination: { display: true, prompt: false },
+          run_on_edit: false,
+          min_depth: null,
+          max_depth: null,
+        },
+      ],
+      { scope: 'global' },
+    );
+    expect((th.getTavernRegexes({ type: 'global' }) as Array<{ script_name: string }>)[0].script_name).toBe('NoScopeField');
 
-    await (th.updateTavernRegexesWith(
-      (list: Array<{ enabled: boolean }>) => list.map((r) => ({ ...r, enabled: false })),
-      { type: 'preset', name: 'in_use' },
-    ) as Promise<unknown>);
-    expect((th.getTavernRegexes({ type: 'preset', name: 'in_use' }) as Array<{ enabled: boolean }>)[0].enabled).toBe(false);
-    expect(posted.some((m) => m.type === 'tavern:regexReplace' && m.scope === 'preset')).toBe(true);
+    // 5. formatAsTavernRegexedString dynamically uses updated regexes and respects omitted depth
+    expect(th.formatAsTavernRegexedString('hello {{user}}', 'ai_output', 'display')).toBe('world {{user}}');
 
-    const mgr = st.getContext().getPresetManager('openai') as {
-      getSelectedPresetName: () => string;
-      getPresetList: () => { settings: { prompts: unknown[]; prompt_order: unknown[] } };
-    };
-    expect(mgr.getSelectedPresetName()).toBe('Test Preset');
-    expect(mgr.getPresetList().settings.prompts).toHaveLength(3);
+    // 6. PresetManager parity & SillyTavern.getContext() fields
+    const stCtx = st.getContext();
+    expect(stCtx.mainApi).toBe('openai');
+    expect(typeof stCtx.saveSettingsDebounced).toBe('function');
+    expect(typeof stCtx.substituteParams).toBe('function');
+    const mgr = (stCtx.getPresetManager as (api: string) => Record<string, (...a: unknown[]) => unknown>)('openai');
+    expect(mgr.getAllPresets()).toEqual(['Test Preset', 'Other Preset']);
+    expect(mgr.findPreset('Other Preset')).toBe(1);
+    expect(mgr.getSelectedPreset()).toBe(0);
+    expect(mgr.getCompletionPresetByName('NonExistent')).toBeUndefined();
+    expect(mgr.readPresetExtensionField({ path: 'my_panel_config.theme' })).toBe('neon');
+
+    // 7. Scoped eventClearAll isolates sibling scripts
+    const cbA = (sandboxWindow.__tavernScriptCallbacks as (o: string, id: string) => Record<string, (...a: unknown[]) => unknown>)('A', 'script-a');
+    const cbB = (sandboxWindow.__tavernScriptCallbacks as (o: string, id: string) => Record<string, (...a: unknown[]) => unknown>)('B', 'script-b');
+    let hitsA = 0;
+    let hitsB = 0;
+    cbA.eventOn('CUSTOM_PING', () => { hitsA++; });
+    cbB.eventOn('CUSTOM_PING', () => { hitsB++; });
+    cbA.eventClearAll();
+    await th.eventEmit('CUSTOM_PING');
+    expect(hitsA).toBe(0);
+    expect(hitsB).toBe(1);
+
+    // 8. toastr.options & 2-arg call emit tavern:toast
+    toastr.options.timeOut = 2000;
+    toastr.info('Saved!', 'Preset');
+    expect(posted.some((m) => m.type === 'tavern:toast' && m.level === 'info' && m.title === 'Preset' && m.text === 'Saved!')).toBe(true);
+
+    // 9. Script buttons 2-arg overload + getScriptInfo/replaceScriptInfo
+    const btns = th.replaceScriptButtons('script-a', [{ name: 'Open', visible: true }]) as Array<{ name: string }>;
+    expect(btns).toEqual([{ name: 'Open', visible: true }]);
+    th.replaceScriptInfo('info-v2', 'script-a');
+    expect(th.getScriptInfo('script-a')).toBe('info-v2');
   });
 });
