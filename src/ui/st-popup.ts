@@ -112,8 +112,10 @@ export class Popup {
   inputResults = new Map<string, boolean>();
   private mainInputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
   private resolver: ((value: unknown) => void) | null = null;
+  private openPromise: Promise<unknown> | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private closed = false;
+  private closing = false;
 
   static util = {
     isPopupOpen(): boolean {
@@ -274,10 +276,8 @@ export class Popup {
       if (typeof entry === 'string') {
         return { text: entry, result: POPUP_RESULT.CUSTOM1 + idx };
       }
-      return {
-        ...entry,
-        result: entry.result !== undefined ? entry.result : POPUP_RESULT.CUSTOM1 + idx,
-      };
+      // Match SillyTavern popup.js: object customButtons without an explicit `result` invoke `action` without closing.
+      return { ...entry };
     });
 
     const makeCustomBtnEl = (btn: PopupCustomButton): HTMLButtonElement => {
@@ -293,7 +293,9 @@ export class Popup {
         } catch {
           // ignore custom button handler errors
         }
-        void this.complete(btn.result ?? POPUP_RESULT.CUSTOM1);
+        if (btn.result !== undefined) {
+          void this.complete(btn.result);
+        }
       };
       return el;
     };
@@ -350,7 +352,8 @@ export class Popup {
   }
 
   async complete(result: number | null, value?: unknown): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.closing) return;
+    this.closing = true;
     this.result = result;
     if (value !== undefined) {
       this.value = value;
@@ -362,12 +365,16 @@ export class Popup {
     if (typeof this.options.onClosing === 'function') {
       try {
         const allow = await this.options.onClosing(this);
-        if (allow === false) return;
+        if (allow === false) {
+          this.closing = false;
+          return;
+        }
       } catch {
         // ignore callback errors
       }
     }
     this.closed = true;
+    this.closing = false;
     if (this.keydownHandler) {
       document.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
@@ -385,6 +392,7 @@ export class Popup {
     }
     const resolve = this.resolver;
     this.resolver = null;
+    this.openPromise = null;
     if (resolve) resolve(this.value);
   }
 
@@ -406,13 +414,24 @@ export class Popup {
       if (this.type === POPUP_TYPE.INPUT) return Promise.resolve(this.inputValue);
       return Promise.resolve(this.options.defaultResult ?? POPUP_RESULT.AFFIRMATIVE);
     }
+    if (this.openPromise && this.dlg?.isConnected && !this.closed) {
+      return this.openPromise;
+    }
     if (!this.dlg) this.buildDom();
     this.closed = false;
+    this.closing = false;
+    if (this.keydownHandler) {
+      document.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
+    }
 
-    return new Promise((resolve) => {
+    const promise = new Promise((resolve) => {
       this.resolver = resolve;
 
       const onKeyDown = (e: KeyboardEvent) => {
+        if (!this.dlg) return;
+        const overlays = document.querySelectorAll('.st-compat-popup-overlay');
+        if (overlays.length > 0 && overlays[overlays.length - 1] !== this.dlg) return;
         if (e.key === 'Escape' && this.options.allowEscapeClose !== false) {
           e.preventDefault();
           void this.complete(POPUP_RESULT.CANCELLED);
@@ -443,6 +462,8 @@ export class Popup {
         setTimeout(() => this.mainInputEl?.focus(), 0);
       }
     });
+    this.openPromise = promise;
+    return promise;
   }
 }
 

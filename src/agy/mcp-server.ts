@@ -330,9 +330,10 @@ function extractActiveScopedVariables(
 }
 
 function summarizeHelperScript(script: TavernHelperScript, index: number) {
+  const contentHash = createHash('sha1').update(script.content).digest('hex').slice(0, 8);
   return {
     index, id: script.id, name: script.name, enabled: script.enabled,
-    button: script.button, charLength: script.content.length,
+    button: script.button, charLength: script.content.length, contentHash,
   };
 }
 
@@ -2153,18 +2154,24 @@ registerAppAction(
     const imported = parseHelperScriptImportJson(raw, fallbackName);
     const existing = mode === 'replace' ? [] : storage.getGlobalHelperScripts();
     const merged = [...existing];
-    const importedIds = new Set<string>();
+    const preExistingCount = existing.length;
+    const replacedIndices = new Set<number>();
     const origins = new Set<string>();
     for (const script of imported) {
       for (const o of getCachedHelperOrigins(script)) origins.add(o);
-      // Match existing scripts by id (or by name only against pre-existing single-script entries without overlapping this batch)
+      // Match existing scripts by id first, or by name against pre-existing entries not yet replaced in this batch
       let idx = script.id ? merged.findIndex((cur) => cur.id && cur.id === script.id) : -1;
-      if (idx < 0 && imported.length === 1 && script.name) {
-        idx = merged.findIndex((cur) => cur.name === script.name && !importedIds.has(cur.id ?? ''));
+      if (idx < 0 && script.name) {
+        idx = merged.findIndex(
+          (cur, i) => i < preExistingCount && !replacedIndices.has(i) && cur.name === script.name,
+        );
       }
-      if (idx >= 0) merged[idx] = script;
-      else merged.push(script);
-      if (script.id) importedIds.add(script.id);
+      if (idx >= 0) {
+        merged[idx] = script;
+        replacedIndices.add(idx);
+      } else {
+        merged.push(script);
+      }
     }
     storage.saveGlobalHelperScripts(merged);
     return {
@@ -2269,16 +2276,19 @@ registerAppAction(
     inputSchema: {
       name: z.string(),
       preset: z.record(z.string(), z.unknown()).optional(),
+      jsonText: z.string().optional(),
       uploadId: z.string().optional(),
       createIfMissing: z.boolean().optional(),
       receiptOnly: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ name, preset: rawPresetInput, uploadId, createIfMissing, receiptOnly }) => {
+  async ({ name, preset: rawPresetInput, jsonText, uploadId, createIfMissing, receiptOnly }) => {
     const rawPreset = uploadId
       ? (JSON.parse(consumeUploadPayload(uploadId)) as Record<string, unknown>)
-      : (rawPresetInput as Record<string, unknown> | undefined);
+      : jsonText
+        ? (JSON.parse(jsonText) as Record<string, unknown>)
+        : (rawPresetInput as Record<string, unknown> | undefined);
     if (!rawPreset || typeof rawPreset !== 'object') {
       throw new Error('Missing preset payload');
     }

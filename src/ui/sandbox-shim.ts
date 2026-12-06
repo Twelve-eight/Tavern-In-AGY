@@ -11,21 +11,6 @@ import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
 
-export function ensureHostJQuery(): void {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const host = window as Window & { $?: unknown; jQuery?: unknown; __TAVERN_JQUERY_SOURCE__?: string };
-  host.__TAVERN_JQUERY_SOURCE__ = licensedJQuery;
-  if (typeof host.jQuery === 'function' && typeof host.$ === 'function') return;
-  try {
-    const script = document.createElement('script');
-    script.textContent = licensedJQuery;
-    document.head.appendChild(script);
-    script.remove();
-  } catch {
-    // ignore in non-DOM test environments
-  }
-}
-
 function sandboxJQueryScript(opaque: boolean): string {
   // The Node-side DOM fixture uses the lightweight shim. In a browser every
   // library installation runs in the child document, before its card scripts.
@@ -593,7 +578,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const HOST_PARENT = window.parent;
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
   const INITIAL_SCOPED_VARS = ${safeJsonForInlineScript(opts.scopedVariables ?? {})};
-  const CHAR = ${safeJsonForInlineScript(opts.charName || 'Character')};
+  let CARD_ID = ${safeJsonForInlineScript(opts.cardId ?? '')};
+  let CHAR = ${safeJsonForInlineScript(opts.charName || 'Character')};
   const USER = ${safeJsonForInlineScript(opts.userName || 'User')};
   let chatId = ${safeJsonForInlineScript(opts.chatSlot || 'default')};
   const CHAT = ${safeJsonForInlineScript(chatMessages)};
@@ -605,12 +591,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   let writeTurnId = ${safeJsonForInlineScript(opts.storyTurns?.at(-1)?.turnId ?? null)};
   let writeGreetingIndex = ${safeJsonForInlineScript(opts.activeGreetingIndex ?? null)};
   function statWriteScope(){
-    return { cardId: ${safeJsonForInlineScript(opts.cardId ?? '')} || undefined,
+    return { cardId: CARD_ID || undefined,
       chatSlot: chatId, turnId: writeTurnId, greetingIndex: writeGreetingIndex ?? undefined };
   }
   let LAST_PUSHED_STAT_JSON = '';
   let pendingHostWrite = null;
-  const EXT = ${safeJsonForInlineScript(opts.customExtensions ?? {})};
+  let EXT = ${safeJsonForInlineScript(opts.customExtensions ?? {})};
   let WORLDBOOKS = ${safeJsonForInlineScript(opts.liteProseMode ? [] : (opts.worldbooks ?? []))};
   let WORLDBOOK_NAMES = ${safeJsonForInlineScript(
     opts.liteProseMode
@@ -619,8 +605,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         ? opts.worldbookNames
         : (opts.worldbooks ?? []).map((b) => b.name),
   )};
-  const CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
-  const CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
+  let CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
+  let CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
   let REGEX_SCRIPTS = ${safeJsonForInlineScript(
     (opts.regexScripts ?? []).map((r) => ({
       findRegex: r.findRegex,
@@ -668,19 +654,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         apiRequests.set(requestId, function(result){ finish(); resolve(result); });
         if (signal && signal.aborted) return abort();
         if (signal) signal.addEventListener('abort', abort, { once: true });
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:apiProxy', requestId, mode, payload }, '*');
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:apiProxy', requestId, mode, payload }, '*');
       });
     }, document.baseURI);
   }
   ${buildSandboxExportBridgeScript()}
   if (${opts.helperRuntime ? 'true' : 'false'}) {
-    window.alert = text => window.parent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
+    window.alert = text => HOST_PARENT.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
   }
 
   function reportScriptError(scriptName, err){
     try {
       const msg = (err && typeof err === 'object' && err.message) ? String(err.message) : String(err || 'Unknown script error');
-      window.parent.postMessage({ widgetId: WID, type: 'tavern:scriptError', scriptName: String(scriptName || window.__TAVERN_CURRENT_SCRIPT__ || 'script'), message: msg }, '*');
+      HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:scriptError', scriptName: String(scriptName || window.__TAVERN_CURRENT_SCRIPT__ || 'script'), message: msg }, '*');
     } catch(e){}
   }
   window.__tavernReportScriptError = reportScriptError;
@@ -773,14 +759,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   // Expose authentic full Lodash, Zod v4 & js-yaml from parent MCP App bundle (zero external CDN dependency)
   try {
-    if (!window._ && window.parent && window.parent.__TAVERN_LODASH__) {
-      window._ = window.parent.__TAVERN_LODASH__;
+    if (!window._ && HOST_PARENT && HOST_PARENT.__TAVERN_LODASH__) {
+      window._ = HOST_PARENT.__TAVERN_LODASH__;
     }
-    if (!window.z && window.parent && window.parent.__TAVERN_ZOD4__) {
-      window.z = window.parent.__TAVERN_ZOD4__;
+    if (!window.z && HOST_PARENT && HOST_PARENT.__TAVERN_ZOD4__) {
+      window.z = HOST_PARENT.__TAVERN_ZOD4__;
     }
-    if (!window.YAML && window.parent && window.parent.__TAVERN_YAML__) {
-      window.YAML = window.parent.__TAVERN_YAML__;
+    if (!window.YAML && HOST_PARENT && HOST_PARENT.__TAVERN_YAML__) {
+      window.YAML = HOST_PARENT.__TAVERN_YAML__;
     }
   } catch(e){}
 
@@ -812,10 +798,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         parentToastr = HOST_PARENT.toastr;
       }
     } catch {}
+    const toastrOptions = Object.assign(
+      { timeOut: 3500, extendedTimeOut: 1000, closeButton: false, progressBar: false, escapeHtml: true },
+      parentToastr && parentToastr.options && typeof parentToastr.options === 'object' ? parentToastr.options : {},
+    );
     if (parentToastr) {
-      window.toastr = parentToastr;
+      // Wrap parentToastr with iframe-local options so one script mutating toastr.options never pollutes others
+      const forward = (level) => function(msg, title, overrides){
+        const merged = Object.assign({}, toastrOptions, overrides && typeof overrides === 'object' ? overrides : {});
+        return parentToastr[level](msg, title, merged);
+      };
+      window.toastr = {
+        options: toastrOptions,
+        info: forward('info'),
+        success: forward('success'),
+        warning: forward('warning'),
+        error: forward('error'),
+        clear: (el) => parentToastr.clear && parentToastr.clear(el),
+        remove: (el) => parentToastr.remove && parentToastr.remove(el),
+      };
     } else {
-      const toastrOptions = { timeOut: 3500, extendedTimeOut: 1000, closeButton: false, progressBar: false, escapeHtml: true };
       const emitToast = (level) => function(msg, title, overrides){
         try {
           HOST_PARENT.postMessage({
@@ -954,8 +956,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function relayEventToHost(evt, args){
     if (evt === 'VARIABLES_UPDATED' || typeof evt !== 'string' || !evt) return;
     try {
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage({
+      if (HOST_PARENT && HOST_PARENT !== window) {
+        HOST_PARENT.postMessage({
           widgetId: WID,
           type: 'tavern:eventBroadcast',
           event: evt,
@@ -988,13 +990,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     relayEventToHost(evt, args);
   }
   async function emitPairAndWait(primary, secondary, ...args){
+    await emitPairAndWaitOpts(true, primary, secondary, ...args);
+  }
+  async function emitPairAndWaitOpts(emitHost, primary, secondary, ...args){
     const seen = new Set();
     await dispatchListenersAsync(primary, args, seen);
     if (secondary && secondary !== primary) {
       await dispatchListenersAsync(secondary, args, seen);
     }
-    const hostEvents = parentContext()?.eventSource;
-    if (hostEvents && hostEvents !== eventSource && hostEvents.emit) await hostEvents.emit(secondary || primary, ...args);
+    if (emitHost) {
+      const hostEvents = parentContext()?.eventSource;
+      if (hostEvents && hostEvents !== eventSource && hostEvents.emit) await hostEvents.emit(secondary || primary, ...args);
+    }
   }
   const INJECTED_PROMPTS = new Map();
   let injectedPromptSeq = 0;
@@ -1155,7 +1162,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function pushScopedVarUpdate(scope, data, scriptId){
     try {
-      window.parent.postMessage({
+      HOST_PARENT.postMessage({
         widgetId: WID,
         type: 'tavern:updateScopedVars',
         scope: scope,
@@ -1274,7 +1281,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     pendingHostWrite = activeRow ? { row: activeRow, swipe: activeRow.swipe_id ?? 0, stat: STAT } : null;
     LAST_PUSHED_STAT_JSON = canonicalJson(STAT);
     try {
-      window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT,
+      HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT,
         scope: { ...statWriteScope(), messageVariables: option?.type === 'message' } }, '*');
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
@@ -1389,7 +1396,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return chat ? chat.length - 1 : LAST_MESSAGE_ID;
   }
   function parentContext(){
-    try { return window.parent !== window ? window.parent.SillyTavern?.getContext?.() : null; } catch { return null; }
+    try { return HOST_PARENT !== window ? HOST_PARENT.SillyTavern?.getContext?.() : null; } catch { return null; }
   }
   // The host chat includes the greeting and both sides of each story turn.
   // Share the same 0-based sequence across both helper and floor same-origin iframes.
@@ -1510,7 +1517,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       console.warn('[TavernHelper] 正文美化沙箱不支持楼层写回，请改在卡片脚本中调用。');
       return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
     }
-    if (!window.parent || window.parent === window) {
+    if (!HOST_PARENT || HOST_PARENT === window) {
       console.warn('[TavernHelper] 楼层写回不可用：当前 iframe 没有宿主桥接。');
       return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
     }
@@ -1530,7 +1537,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         },
       });
       try {
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:mutateMessages', requestId: reqId, ops: ops }, '*');
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:mutateMessages', requestId: reqId, ops: ops }, '*');
       } catch(e){
         clearTimeout(timer);
         PENDING_MSG_REQS.delete(reqId);
@@ -1561,7 +1568,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         const hasVariables = item.data?.stat_data !== undefined || Array.isArray(item.swipes_data);
         if (item.message_id === 0 && typeof item.swipe_id === 'number' && !hasVariables) {
           try {
-            window.parent.postMessage({ widgetId: WID, type: 'tavern:selectGreeting', index: item.swipe_id }, '*');
+            HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:selectGreeting', index: item.swipe_id }, '*');
           } catch(e){}
         }
         let data = item.data;
@@ -1998,7 +2005,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (forwarded.length > 0) {
       try {
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || ') }, '*');
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || ') }, '*');
       } catch(e){}
     }
     return lastResult;
@@ -2175,7 +2182,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (WORLDBOOK_CACHE.has(target)) {
       return Promise.resolve(cloneDeep(WORLDBOOK_CACHE.get(target)));
     }
-    if (!window.parent || window.parent === window) {
+    if (!HOST_PARENT || HOST_PARENT === window) {
       return Promise.reject(new Error('Worldbook host bridge unavailable: ' + target));
     }
     return new Promise(function(resolve, reject){
@@ -2197,7 +2204,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         },
       });
       try {
-        window.parent.postMessage({
+        HOST_PARENT.postMessage({
           widgetId: WID,
           type: 'tavern:worldbookGet',
           requestId: reqId,
@@ -2237,7 +2244,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     WORLDBOOK_CACHE.set(target, cloneDeep(normalized));
     try {
-      window.parent.postMessage({
+      HOST_PARENT.postMessage({
         widgetId: WID,
         type: 'tavern:worldbookReplace',
         bookName: target,
@@ -2312,7 +2319,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const out = {};
     window.__TAVERN_SCRIPT_REGISTRY__.forEach((entry, id) => {
       if (entry && Array.isArray(entry.buttons)) {
-        out[id] = cloneDeep(entry.buttons.filter(b => b && b.visible !== false));
+        out[id] = entry.buttons
+          .filter(b => b && b.visible !== false)
+          .map(b => ({ button_id: buttonEvent(id, b.name), button_name: b.name }));
       }
     });
     return out;
@@ -3056,21 +3065,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       openai_max_tokens: s.max_completion_tokens ?? 4096,
       n: s.reply_count ?? 1,
       temperature: s.temperature ?? 1,
-      temp_openai: s.temperature ?? 1,
       top_p: s.top_p ?? 1,
-      top_p_openai: s.top_p ?? 1,
       top_k: s.top_k ?? 0,
-      top_k_openai: s.top_k ?? 0,
       top_a: s.top_a ?? 0,
-      top_a_openai: s.top_a ?? 0,
       min_p: s.min_p ?? 0,
-      min_p_openai: s.min_p ?? 0,
       frequency_penalty: s.frequency_penalty ?? 0,
-      freq_pen_openai: s.frequency_penalty ?? 0,
       presence_penalty: s.presence_penalty ?? 0,
-      pres_pen_openai: s.presence_penalty ?? 0,
       repetition_penalty: s.repetition_penalty ?? 1,
-      repetition_penalty_openai: s.repetition_penalty ?? 1,
       seed: s.seed ?? -1,
       stream_openai: Boolean(s.should_stream ?? true),
       squash_system_messages: Boolean(s.squash_system_messages ?? false),
@@ -3259,6 +3260,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     updateScriptButtonsWith,
     getAllEnabledScriptButtons,
     getIframeName,
+    getMessageId: getCurrentMessageId,
+    reloadIframe: () => { try { window.location.reload(); } catch {} },
+    getScriptTrees: () => [],
     getCurrentCharacterName,
     getCharData,
     default_preset: DEFAULT_PRESET,
@@ -3347,21 +3351,41 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return {};
   })();
   let extSettingsTimer = null;
-  function saveSettings(){
+  async function saveSettings(){
     try { window.localStorage.setItem('__tavern_extension_settings__', JSON.stringify(EXTENSION_SETTINGS)); } catch {}
-    return Promise.resolve();
+    try { await presetManagerShim.saveSettings(); } catch {}
   }
   function saveSettingsDebounced(){
     clearTimeout(extSettingsTimer);
-    extSettingsTimer = setTimeout(saveSettings, 300);
+    extSettingsTimer = setTimeout(() => { void saveSettings(); }, 300);
   }
   async function writeExtensionField(characterId, key, value){
     setByPath(EXT, key, cloneDeep(value));
     saveSettingsDebounced();
   }
+  function setExtensionPrompt(key, value, position, depth, scan, role){
+    const id = 'ext_prompt_' + String(key || 'default');
+    const text = typeof value === 'string' ? value : '';
+    if (!text) {
+      uninjectPrompts([id]);
+      return;
+    }
+    const roleName = role === 1 || role === 'user' ? 'user' : (role === 2 || role === 'assistant' ? 'assistant' : 'system');
+    injectPrompts([{
+      id,
+      content: text,
+      position: position === 1 ? 'in_chat' : 'in_chat',
+      depth: typeof depth === 'number' && Number.isFinite(depth) ? depth : 0,
+      role: roleName,
+      should_scan: Boolean(scan),
+    }]);
+  }
+  function executeSlashCommandsWithOptions(command){
+    return triggerSlash(String(command ?? ''));
+  }
   const SillyTavern = {
-    name1: USER,
-    name2: CHAR,
+    get name1(){ return USER; },
+    get name2(){ return CHAR; },
     mainApi: 'openai',
     characterId: 0,
     groupId: null,
@@ -3371,8 +3395,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     extensionSettings: EXTENSION_SETTINGS,
     saveSettings,
     saveSettingsDebounced,
+    saveChat: () => Promise.resolve(),
+    saveMetadata: () => Promise.resolve(),
     substituteParams: substitudeMacros,
     writeExtensionField,
+    setExtensionPrompt,
+    executeSlashCommandsWithOptions,
     POPUP_TYPE: POPUP_TYPE_FALLBACK,
     POPUP_RESULT: POPUP_RESULT_FALLBACK,
     Popup: PopupCompat,
@@ -3400,8 +3428,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         extensionSettings: EXTENSION_SETTINGS,
         saveSettings,
         saveSettingsDebounced,
+        saveChat: () => Promise.resolve(),
+        saveMetadata: () => Promise.resolve(),
         substituteParams: substitudeMacros,
         writeExtensionField,
+        setExtensionPrompt,
+        executeSlashCommandsWithOptions,
         POPUP_TYPE: POPUP_TYPE_FALLBACK,
         POPUP_RESULT: POPUP_RESULT_FALLBACK,
         Popup: PopupCompat,
@@ -3440,7 +3472,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (emitUpdateIfChanged) {
         LAST_PUSHED_STAT_JSON = afterJson;
         try {
-          window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT, scope: statWriteScope() }, '*');
+          HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT, scope: statWriteScope() }, '*');
         } catch(e){}
       }
     }
@@ -3520,7 +3552,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (!schema || typeof schema.safeParse !== 'function') return false;
     REGISTERED_SCHEMAS.push(schema);
     try {
-      window.parent.postMessage({ widgetId: WID, type: 'tavern:schemaRegistered', count: REGISTERED_SCHEMAS.length }, '*');
+      HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:schemaRegistered', count: REGISTERED_SCHEMAS.length }, '*');
     } catch(e){}
     if (STAT && Object.keys(STAT).length > 0) {
       runRegisteredSchemas(STAT, true);
@@ -3580,7 +3612,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   function getSharedGlobalHost(){
     try {
-      if (window.parent && window.parent !== window && window.parent.document) return window.parent;
+      if (HOST_PARENT && HOST_PARENT !== window && HOST_PARENT.document) return HOST_PARENT;
     } catch {}
     return window;
   }
@@ -3963,7 +3995,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         const isHtmlString = (str) => {
           if (typeof str !== 'string') return false;
           const trimmed = str.trim();
-          return trimmed.startsWith('<') && trimmed.endsWith('>') && trimmed.length >= 3;
+          return trimmed.length >= 3 && trimmed.includes('<') && /<[a-zA-Z!/]/.test(trimmed);
         };
         const convertHtmlArgs = (args) => {
           const out = [];
@@ -3982,8 +4014,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           return out;
         };
         const customJQuery = function(selector, context){
+          // Never mutate prototype of jQuery's shared rootjQuery singleton returned by $(readyFn)
+          if (typeof selector === 'function') {
+            return parentJQuery(selector);
+          }
           const res = parentJQuery(selector, context);
-          Object.setPrototypeOf(res, customJQuery.fn);
+          if (res && typeof res === 'object') Object.setPrototypeOf(res, customJQuery.fn);
           if (isHtmlString(selector)) {
             res.each(function(){ markElementTree(this); });
           }
@@ -3992,7 +4028,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         Object.setPrototypeOf(customJQuery, parentJQuery);
         customJQuery.fn = customJQuery.prototype = Object.create(parentJQuery.fn);
         customJQuery.fn.constructor = customJQuery;
-        ['append', 'prepend', 'before', 'after', 'html'].forEach((method) => {
+        ['append', 'prepend', 'before', 'after', 'html', 'replaceWith', 'wrap'].forEach((method) => {
+          if (typeof parentJQuery.fn[method] !== 'function') return;
           customJQuery.fn[method] = function(...args){
             const converted = convertHtmlArgs(args);
             const res = parentJQuery.fn[method].apply(this, converted);
@@ -4000,6 +4037,21 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             return res;
           };
         });
+        const fnProxyCache = new WeakMap();
+        const wrapTargetFunction = (fn, targetObj, proxyObj) => {
+          let cached = fnProxyCache.get(fn);
+          if (cached) return cached;
+          // Transparent function Proxy preserves constructors (new Popup(...)) and static properties (Popup.show, URL.createObjectURL)
+          // while binding this to the real target for ordinary method calls invoked via the proxy.
+          cached = new Proxy(fn, {
+            apply(f, thisArg, argArray){
+              const receiver = (thisArg === proxyObj || thisArg === undefined) ? targetObj : thisArg;
+              return Reflect.apply(f, receiver, argArray);
+            },
+          });
+          fnProxyCache.set(fn, cached);
+          return cached;
+        };
         const parentDocumentProxy = new Proxy(parentDoc, {
           get(target, prop){
             if (prop === 'createElement') {
@@ -4020,7 +4072,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             if (typeof val === 'function') {
               const desc = Object.getOwnPropertyDescriptor(target, prop);
               if (desc && !desc.writable && !desc.configurable) return val;
-              return val.bind(target);
+              return wrapTargetFunction(val, target, parentDocumentProxy);
             }
             return val;
           },
@@ -4036,7 +4088,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             if (typeof val === 'function') {
               const desc = Object.getOwnPropertyDescriptor(target, prop);
               if (desc && !desc.writable && !desc.configurable) return val;
-              return val.bind(target);
+              return wrapTargetFunction(val, target, parentProxy);
             }
             return val;
           },
@@ -4078,6 +4130,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             if (el && el.nodeType === 1) el.setAttribute('data-th-iframe-id', WID);
             return el;
           };
+          if (typeof Node !== 'undefined' && Node.prototype && typeof Node.prototype.cloneNode === 'function') {
+            const origClone = Node.prototype.cloneNode;
+            Node.prototype.cloneNode = function(deep){
+              const cloned = origClone.call(this, deep);
+              try {
+                const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(WID) : WID;
+                if (this.nodeType === 1 && typeof this.closest === 'function' && this.closest('[data-th-iframe-id="' + esc + '"]')) {
+                  if (deep) markElementTree(cloned);
+                  else if (cloned && cloned.nodeType === 1) cloned.setAttribute('data-th-iframe-id', WID);
+                }
+              } catch {}
+              return cloned;
+            };
+          }
         } catch {}
         const cleanupParentDom = () => {
           recordedParentWrites.forEach((state, prop) => {
@@ -4257,8 +4323,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   if (${opts.helperRuntime ? 'true' : 'false'}) {
     try {
       if (HOST_PARENT && HOST_PARENT !== window) {
+        const stack = Array.isArray(HOST_PARENT.__tavernRuntimeStack)
+          ? HOST_PARENT.__tavernRuntimeStack
+          : (HOST_PARENT.__tavernRuntimeStack = []);
+        const entry = { wid: WID, th: TavernHelper, pm: presetManagerShim };
+        stack.push(entry);
         HOST_PARENT.TavernHelper = TavernHelper;
         HOST_PARENT.__tavernPresetManager = presetManagerShim;
+        window.addEventListener('pagehide', () => {
+          try {
+            const idx = stack.indexOf(entry);
+            if (idx >= 0) stack.splice(idx, 1);
+            const top = stack.length > 0 ? stack[stack.length - 1] : null;
+            if (HOST_PARENT.TavernHelper === TavernHelper) {
+              if (top) HOST_PARENT.TavernHelper = top.th;
+              else delete HOST_PARENT.TavernHelper;
+            }
+            if (HOST_PARENT.__tavernPresetManager === presetManagerShim) {
+              if (top) HOST_PARENT.__tavernPresetManager = top.pm;
+              else delete HOST_PARENT.__tavernPresetManager;
+            }
+          } catch {}
+        }, { once: true });
       }
     } catch {}
   }
@@ -4276,8 +4362,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.$ = jQueryShim;
 
   try {
-    const parentEvents = window.parent.SillyTavern?.getContext().eventSource;
-    if (parentEvents && window.parent !== window) {
+    const parentEvents = HOST_PARENT.SillyTavern?.getContext().eventSource;
+    if (parentEvents && HOST_PARENT !== window) {
       const updated = (name, entries) => {
         WORLDBOOK_CACHE.set(name, cloneDeep(entries));
         emitLocal(eventTypes.WORLDINFO_UPDATED, [name, entries]);
@@ -4292,7 +4378,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const msg = evt && evt.data;
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'tavern:previewSettlement') {
-      if (!${Boolean(opts.helperRuntime && opts.previewSettlement)} || evt.source !== window.parent ||
+      if (!${Boolean(opts.helperRuntime && opts.previewSettlement)} || evt.source !== HOST_PARENT ||
           !writeTurnId || msg.turnId !== writeTurnId) return;
       const scope = statWriteScope();
       const snapshot = makeMvuSnapshot(STAT);
@@ -4300,12 +4386,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const before = previous?.variables?.[previous.swipe_id ?? 0]?.stat_data ?? STAT;
       void emitLocalAsync(MVU_EVENTS.VARIABLE_UPDATE_ENDED, [snapshot, makeMvuSnapshot(before)]).then(() => {
         if (JSON.stringify(scope) !== JSON.stringify(statWriteScope())) return;
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:settlementPreview', scope, statData: snapshot.stat_data }, '*');
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:settlementPreview', scope, statData: snapshot.stat_data }, '*');
       });
       return;
     }
     if (msg.type === 'tavern:hostEvent' && typeof msg.event === 'string' && msg.event) {
-      if (evt.source !== window.parent && evt.source !== window) return;
+      if (evt.source !== HOST_PARENT && evt.source !== window) return;
       if (typeof msg.originWidgetId === 'string' && msg.originWidgetId && msg.originWidgetId === WID) return;
       // Once any floor is sent (by a script or by the user typing), the staged /trigger text is
       // consumed; keeping it would let a later bare /trigger resend an old line.
@@ -4316,7 +4402,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:apiProxyResponse' || msg.type === 'tavern:scriptButtonClick' || msg.type === 'tavern:prepareGeneration') {
-      if (evt.source !== window.parent && evt.source !== window) return;
+      if (evt.source !== HOST_PARENT && evt.source !== window) return;
       if (msg.type === 'tavern:apiProxyResponse') {
         if (msg.widgetId === WID) apiRequests.get(msg.requestId)?.(msg);
       } else if (msg.type === 'tavern:scriptButtonClick') {
@@ -4327,6 +4413,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         const reqId = msg.requestId;
         const userText = typeof msg.userText === 'string' ? msg.userText : '';
         const genType = typeof msg.generationType === 'string' && msg.generationType ? msg.generationType : 'normal';
+        const shouldEmitHost = msg.emitHostEvents !== false;
         if (activeGenAbort) {
           try { activeGenAbort.abort(); } catch {}
         }
@@ -4358,10 +4445,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               quietToLoud: false,
               signal: controller ? controller.signal : undefined,
             };
-            await emitPairAndWait(tavern_events.MESSAGE_SENT, eventTypes.MESSAGE_SENT, userChatIndex);
-            await emitPairAndWait(tavern_events.USER_MESSAGE_RENDERED, eventTypes.USER_MESSAGE_RENDERED, userChatIndex);
-            await emitPairAndWait(tavern_events.GENERATION_STARTED, eventTypes.GENERATION_STARTED, genType, options, false);
-            await emitPairAndWait(tavern_events.GENERATION_AFTER_COMMANDS, eventTypes.GENERATION_AFTER_COMMANDS, genType, options, false);
+            await emitPairAndWaitOpts(shouldEmitHost, tavern_events.MESSAGE_SENT, eventTypes.MESSAGE_SENT, userChatIndex);
+            await emitPairAndWaitOpts(shouldEmitHost, tavern_events.USER_MESSAGE_RENDERED, eventTypes.USER_MESSAGE_RENDERED, userChatIndex);
+            await emitPairAndWaitOpts(shouldEmitHost, tavern_events.GENERATION_STARTED, eventTypes.GENERATION_STARTED, genType, options, false);
+            await emitPairAndWaitOpts(shouldEmitHost, tavern_events.GENERATION_AFTER_COMMANDS, eventTypes.GENERATION_AFTER_COMMANDS, genType, options, false);
             const prompts = await resolveActiveInjectedPrompts();
             if (parentContext()?.eventSource || LISTENERS.has(tavern_events.CHAT_COMPLETION_PROMPT_READY) || LISTENERS.has(tavern_events.CHAT_COMPLETION_SETTINGS_READY)) {
               const source = parentContext()?.chat ?? CHAT;
@@ -4370,9 +4457,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               const originals = new Map(chat.map(message => [message, { ...message }]));
               const priorMessages = Array.from(originals.values());
               const payload = { chat, dryRun: false };
-              await emitPairAndWait(tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
+              await emitPairAndWaitOpts(shouldEmitHost, tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
               const request = { type: genType, messages: payload.chat };
-              await emitPairAndWait(tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
+              await emitPairAndWaitOpts(shouldEmitHost, tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
               if (!controller?.signal.aborted) {
                 for (const [index, message] of request.messages.entries()) {
                   const text = typeof message.content === 'string' ? message.content : (Array.isArray(message.content)
@@ -4387,10 +4474,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
                 }
               }
             }
-            window.parent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationResult', requestId: reqId, prompts }, '*');
+            HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationResult', requestId: reqId, prompts }, '*');
           } catch (e) {
             reportScriptError('prepareGeneration', e);
-            window.parent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationResult', requestId: reqId, prompts: [] }, '*');
+            HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationResult', requestId: reqId, prompts: [] }, '*');
           } finally {
             if (activeGenAbort === controller) activeGenAbort = null;
           }
@@ -4426,6 +4513,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (resolve) resolve(Boolean(msg.found), Array.isArray(msg.regexes) ? msg.regexes : []);
       return;
     }
+    if (msg.type === 'tavern:cardSync') {
+      if (typeof msg.cardId === 'string') CARD_ID = msg.cardId;
+      if (typeof msg.charName === 'string' && msg.charName) CHAR = msg.charName;
+      if (msg.charData && typeof msg.charData === 'object') CHAR_DATA = cloneDeep(msg.charData);
+      if (msg.customExtensions && typeof msg.customExtensions === 'object') EXT = cloneDeep(msg.customExtensions);
+      if ('charWorldbookName' in msg) CHAR_WORLDBOOK_NAME = msg.charWorldbookName ?? null;
+      if (Array.isArray(msg.worldbookNames)) WORLDBOOK_NAMES = msg.worldbookNames.slice();
+      if (Array.isArray(msg.charRegexes)) {
+        REGEX_BUCKETS.character = cloneDeep(msg.charRegexes);
+        if (CHAR) CHAR_REGEX_CACHE.set(CHAR, cloneDeep(msg.charRegexes));
+        syncLiveRegexScriptsFromBuckets();
+      }
+      return;
+    }
     if (msg.type === 'tavern:presetSync') {
       const prevActive = ACTIVE_PRESET_NAME;
       if (Array.isArray(msg.presetNames)) PRESET_NAMES = msg.presetNames.slice();
@@ -4433,6 +4534,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (msg.activePresetData && typeof msg.activePresetData === 'object') {
         PRESET_CACHE.set('in_use', cloneDeep(msg.activePresetData));
         if (ACTIVE_PRESET_NAME) PRESET_CACHE.set(ACTIVE_PRESET_NAME, cloneDeep(msg.activePresetData));
+      } else if ('activePresetData' in msg && msg.activePresetData === null) {
+        PRESET_CACHE.delete('in_use');
+        if (!msg.activePresetName) ACTIVE_PRESET_NAME = '';
       }
       if (Array.isArray(msg.globalRegexes)) REGEX_BUCKETS.global = cloneDeep(msg.globalRegexes);
       if (Array.isArray(msg.presetRegexes)) REGEX_BUCKETS.preset = cloneDeep(msg.presetRegexes);
@@ -4645,7 +4749,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const h = measureContentHeight();
       if (h > 0 && h !== lastSentH) {
         lastSentH = h;
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:resize', height: h }, '*');
+        HOST_PARENT.postMessage({ widgetId: WID, type: 'tavern:resize', height: h }, '*');
       }
     } catch(e){}
   }

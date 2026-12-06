@@ -414,7 +414,7 @@ export function fromTavernPreset(
   let prompts: PresetPromptItem[] = base?.prompts ? [...base.prompts] : [];
   if (rawPrompts) {
     const usedIds = new Set<string>();
-    const allocateUniqueId = (item: Record<string, unknown>, baseKey: string): string => {
+    const allocateUniqueId = (baseKey: string): string => {
       if (!baseKey) return `prompt-${Math.random().toString(36).slice(2, 8)}`;
       if (!usedIds.has(baseKey)) {
         usedIds.add(baseKey);
@@ -425,7 +425,6 @@ export function fromTavernPreset(
       while (usedIds.has(`${baseKey}-${n}`)) n++;
       const dedup = `${baseKey}-${n}`;
       usedIds.add(dedup);
-      item = { ...item, id: dedup, identifier: dedup };
       return dedup;
     };
 
@@ -472,7 +471,7 @@ export function fromTavernPreset(
         const rawKey = String(item.id ?? item.identifier ?? '');
         const isSysOrPh = SYSTEM_PROMPT_IDS.has(rawKey) || PLACEHOLDER_PROMPT_IDS.has(rawKey);
         if (isSysOrPh && usedIds.has(rawKey)) continue;
-        const uniqueKey = allocateUniqueId(item, rawKey);
+        const uniqueKey = allocateUniqueId(rawKey);
         mapped.push(
           fromTavernPresetPrompt(
             uniqueKey !== rawKey ? { ...item, id: uniqueKey, identifier: uniqueKey } : item,
@@ -484,7 +483,7 @@ export function fromTavernPreset(
       for (const item of rawUnused) {
         const rawKey = String(item.id ?? item.identifier ?? '');
         if (rawKey && usedIds.has(rawKey)) continue;
-        const uniqueKey = allocateUniqueId(item, rawKey);
+        const uniqueKey = allocateUniqueId(rawKey);
         mapped.push(
           fromTavernPresetPrompt(
             uniqueKey !== rawKey ? { ...item, id: uniqueKey, identifier: uniqueKey, enabled: false } : { ...item, enabled: false },
@@ -500,9 +499,11 @@ export function fromTavernPreset(
   // Regex scripts & arbitrary extensions preservation
   let regexScripts: RegexScript[] = base?.regexScripts ? [...base.regexScripts] : [];
   let tavernHelperScripts: TavernHelperScript[] | undefined = base?.tavernHelperScripts;
-  const nextExtensions: Record<string, unknown> = { ...(base?.extensions ?? {}) };
-
   const ext = raw.extensions as Record<string, unknown> | undefined;
+  // When raw.extensions is explicitly passed, honor key deletions (do not resurrect deleted custom keys from base).
+  const nextExtensions: Record<string, unknown> =
+    ext && typeof ext === 'object' && !Array.isArray(ext) ? {} : { ...(base?.extensions ?? {}) };
+
   if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
     if (Array.isArray(ext.regex_scripts)) {
       regexScripts = (ext.regex_scripts as Array<Record<string, unknown>>).map((r) => {
@@ -516,15 +517,29 @@ export function fromTavernPreset(
         const thObj = v as Record<string, unknown>;
         if (thObj.variables && typeof thObj.variables === 'object' && !Array.isArray(thObj.variables)) {
           nextExtensions.tavern_helper = { variables: { ...(thObj.variables as Record<string, unknown>) } };
+        } else if (base?.extensions?.tavern_helper) {
+          nextExtensions.tavern_helper = base.extensions.tavern_helper;
         }
-        // Preserve helper scripts on newly created presets or when script contents are explicitly provided
+        // Preserve helper scripts on newly created presets or when script contents are explicitly provided,
+        // backfilling omitted `content: ''` stubs from existing base scripts so adding one script never wipes others.
         if (Array.isArray(thObj.scripts) && thObj.scripts.length > 0) {
           const hasAnyContent = (thObj.scripts as Array<Record<string, unknown>>).some(
             (sc) => typeof sc?.content === 'string' && sc.content.length > 0,
           );
           if (!base?.tavernHelperScripts || hasAnyContent) {
             try {
-              tavernHelperScripts = parseHelperScriptImportJson(thObj.scripts, opts?.name ?? base?.name ?? 'Preset Script');
+              const parsed = parseHelperScriptImportJson(thObj.scripts, opts?.name ?? base?.name ?? 'Preset Script');
+              const baseById = new Map<string, TavernHelperScript>();
+              const baseByName = new Map<string, TavernHelperScript>();
+              for (const bs of base?.tavernHelperScripts ?? []) {
+                if (bs.id) baseById.set(bs.id, bs);
+                if (bs.name && !baseByName.has(bs.name)) baseByName.set(bs.name, bs);
+              }
+              tavernHelperScripts = parsed.map((sc) => {
+                if (sc.content) return sc;
+                const matched = (sc.id ? baseById.get(sc.id) : undefined) ?? baseByName.get(sc.name);
+                return matched ? { ...sc, content: matched.content } : sc;
+              });
             } catch {
               // ignore invalid empty script stubs
             }
@@ -537,6 +552,7 @@ export function fromTavernPreset(
   }
 
   // Full sampling & generation settings round-trip (all 23 TavernPresetSettings fields)
+  // Legacy *_openai aliases are applied BEFORE canonical keys so modifying `temperature` etc. is never overwritten by stale aliases.
   const samplingMeta: Record<string, unknown> = { ...(base?.samplingMeta ?? {}) };
   const s = (raw.settings && typeof raw.settings === 'object' ? raw.settings : raw) as Record<string, unknown>;
   const mapNum = (fromKey: string, toKey: string) => {
@@ -554,43 +570,43 @@ export function fromTavernPreset(
       samplingMeta[toKey] = s[fromKey];
     }
   };
-  mapNum('temperature', 'temperature');
   mapNum('temp_openai', 'temperature');
-  mapNum('top_p', 'top_p');
+  mapNum('temperature', 'temperature');
   mapNum('top_p_openai', 'top_p');
-  mapNum('top_k', 'top_k');
+  mapNum('top_p', 'top_p');
   mapNum('top_k_openai', 'top_k');
-  mapNum('top_a', 'top_a');
+  mapNum('top_k', 'top_k');
   mapNum('top_a_openai', 'top_a');
-  mapNum('min_p', 'min_p');
+  mapNum('top_a', 'top_a');
   mapNum('min_p_openai', 'min_p');
-  mapNum('frequency_penalty', 'frequency_penalty');
+  mapNum('min_p', 'min_p');
   mapNum('freq_pen_openai', 'frequency_penalty');
-  mapNum('presence_penalty', 'presence_penalty');
+  mapNum('frequency_penalty', 'frequency_penalty');
   mapNum('pres_pen_openai', 'presence_penalty');
-  mapNum('repetition_penalty', 'repetition_penalty');
+  mapNum('presence_penalty', 'presence_penalty');
   mapNum('repetition_penalty_openai', 'repetition_penalty');
-  mapNum('max_context', 'openai_max_context');
+  mapNum('repetition_penalty', 'repetition_penalty');
   mapNum('openai_max_context', 'openai_max_context');
-  mapNum('max_completion_tokens', 'openai_max_tokens');
+  mapNum('max_context', 'openai_max_context');
   mapNum('openai_max_tokens', 'openai_max_tokens');
+  mapNum('max_completion_tokens', 'openai_max_tokens');
   mapNum('seed', 'seed');
-  mapNum('reply_count', 'n');
   mapNum('n', 'n');
-  mapBool('should_stream', 'stream_openai');
+  mapNum('reply_count', 'n');
   mapBool('stream_openai', 'stream_openai');
+  mapBool('should_stream', 'stream_openai');
   mapBool('squash_system_messages', 'squash_system_messages');
   mapStr('reasoning_effort', 'reasoning_effort');
-  mapBool('request_thoughts', 'show_thoughts');
   mapBool('show_thoughts', 'show_thoughts');
+  mapBool('request_thoughts', 'show_thoughts');
   mapBool('request_images', 'request_images');
-  mapBool('enable_function_calling', 'function_calling');
   mapBool('function_calling', 'function_calling');
+  mapBool('enable_function_calling', 'function_calling');
   mapBool('enable_web_search', 'enable_web_search');
-  mapBool('allow_sending_videos', 'video_inlining');
   mapBool('video_inlining', 'video_inlining');
-  mapBool('wrap_user_messages_in_quotes', 'wrap_in_quotes');
+  mapBool('allow_sending_videos', 'video_inlining');
   mapBool('wrap_in_quotes', 'wrap_in_quotes');
+  mapBool('wrap_user_messages_in_quotes', 'wrap_in_quotes');
 
   if (typeof s.allow_sending_images === 'string') {
     samplingMeta.allow_sending_images = s.allow_sending_images;

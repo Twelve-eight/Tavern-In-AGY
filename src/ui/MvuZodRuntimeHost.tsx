@@ -21,7 +21,7 @@ import type { CardFrontendPayload } from './TavernFrontendHost';
 export interface MvuZodRuntimeHandle {
   previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
-  prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
+  prepareGeneration: (userText: string, generationType?: string, emitHostEvents?: boolean) => Promise<ScriptInjectedPrompt[]>;
 }
 
 interface MvuZodRuntimeHostProps {
@@ -124,7 +124,7 @@ export function MvuZodRuntimeHost({
     clickButton(scriptId, buttonName) {
       iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:scriptButtonClick', scriptId, buttonName }, '*');
     },
-    prepareGeneration(userText, generationType = 'normal') {
+    prepareGeneration(userText, generationType = 'normal', emitHostEvents = true) {
       const target = iframeRef.current?.contentWindow;
       if (!target || !iframeLoadedRef.current) return Promise.resolve([]);
       const requestId = `prep-${++prepareSeqRef.current}-${Date.now()}`;
@@ -135,7 +135,7 @@ export function MvuZodRuntimeHost({
         }, 195_000);
         pendingPreparesRef.current.set(requestId, { resolve, timer });
         try {
-          target.postMessage({ type: 'tavern:prepareGeneration', requestId, userText, generationType }, '*');
+          target.postMessage({ type: 'tavern:prepareGeneration', requestId, userText, generationType, emitHostEvents }, '*');
         } catch {
           window.clearTimeout(timer);
           pendingPreparesRef.current.delete(requestId);
@@ -159,7 +159,14 @@ export function MvuZodRuntimeHost({
   const enabledScripts = frontend?.helperScripts ?? [];
   const scriptsSignature = useMemo(() => {
     if (!frontend || enabledScripts.length === 0) return '';
-    const scriptKey = enabledScripts.map(s => [s.id, s.name, s.content.length, s.button]);
+    const scriptKey = enabledScripts.map(s => [
+      s.id,
+      s.name,
+      s.content.length,
+      s.content.slice(0, 64),
+      s.content.slice(-64),
+      s.button,
+    ]);
     // Global scripts stay alive across card/preset switches; scoped scripts track cardId & script list.
     if (scopeMode === 'global') {
       return JSON.stringify(['global', runtimeRevision, scriptKey]);
@@ -484,6 +491,36 @@ export function MvuZodRuntimeHost({
       // ignore
     }
   }, [frontend?.worldbooks, scriptsSignature]);
+
+  useEffect(() => {
+    if (!scriptsSignature || !iframeLoadedRef.current || !frontend) return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          type: 'tavern:cardSync',
+          cardId: frontend.cardId ?? '',
+          charName: frontend.cardName ?? 'Character',
+          charData: frontend.charData ?? null,
+          customExtensions: frontend.customExtensions ?? {},
+          charWorldbookName: frontend.charWorldbookName ?? null,
+          worldbookNames: frontend.worldbookNames ?? [],
+          charRegexes: frontend.charRegexes ?? [],
+        },
+        '*',
+      );
+    } catch {
+      // ignore
+    }
+  }, [
+    frontend?.cardId,
+    frontend?.cardName,
+    frontend?.charData,
+    frontend?.customExtensions,
+    frontend?.charWorldbookName,
+    frontend?.worldbookNames,
+    frontend?.charRegexes,
+    scriptsSignature,
+  ]);
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current || !frontend) return;

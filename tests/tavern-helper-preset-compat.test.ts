@@ -545,10 +545,195 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     toastr.info('Saved!', 'Preset');
     expect(posted.some((m) => m.type === 'tavern:toast' && m.level === 'info' && m.title === 'Preset' && m.text === 'Saved!')).toBe(true);
 
-    // 9. Script buttons 2-arg overload + getScriptInfo/replaceScriptInfo
+    // 9. Script buttons 2-arg overload + getScriptInfo/replaceScriptInfo + getAllEnabledScriptButtons shape
     const btns = th.replaceScriptButtons('script-a', [{ name: 'Open', visible: true }]) as Array<{ name: string }>;
     expect(btns).toEqual([{ name: 'Open', visible: true }]);
+    const allBtns = th.getAllEnabledScriptButtons() as Record<string, Array<{ button_id: string; button_name: string }>>;
+    expect(allBtns['script-a']).toEqual([{ button_id: 'script_button::script-a::Open', button_name: 'Open' }]);
     th.replaceScriptInfo('info-v2', 'script-a');
     expect(th.getScriptInfo('script-a')).toBe('info-v2');
+  });
+
+  it('guards P0-2/P1-1/P1-2/P1-4/P1-6/P1-8 when parentProxy + parent jQuery is active', async () => {
+    const tp = toTavernPreset(samplePreset);
+    const html = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-proxy-test',
+      cardId: 'card-a',
+      charName: 'CharA',
+      userName: 'UserA',
+      statData: {},
+      helperRuntime: true,
+      presetNames: ['Test Preset'],
+      activePresetName: 'Test Preset',
+      activePresetData: tp as unknown as Record<string, unknown>,
+      globalRegexes: [],
+      presetRegexes: [],
+      charRegexes: [],
+    });
+    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    const shimCode = scriptMatches.map((m) => m[1]).find((s) => s.includes('getPresetNames'));
+    expect(shimCode).toBeTruthy();
+
+    const posted: Array<Record<string, unknown>> = [];
+    const listeners: Array<(evt: { source: unknown; data: Record<string, unknown> }) => void> = [];
+    const pagehideListeners: Array<() => void> = [];
+    const rootJQuerySingleton = { isRootSingleton: true };
+    const parentJQueryFn = Object.assign(
+      function (sel: unknown) {
+        if (typeof sel === 'function') return rootJQuerySingleton;
+        return {
+          jquery: '3.7.1',
+          each(cb: (this: unknown) => void) {
+            cb.call({ nodeType: 1, setAttribute() {} });
+            return this;
+          },
+        };
+      },
+      { fn: { jquery: '3.7.1', append() { return this; }, ready(fn: () => void) { fn(); return this; } } },
+    );
+    class FakePopup {
+      static show = { confirm: () => 'confirmed' };
+      static util = { isPopupOpen: () => false };
+      arg: unknown;
+      constructor(arg: unknown) { this.arg = arg; }
+    }
+    const parentObj: Record<string, unknown> = {
+      $: parentJQueryFn,
+      jQuery: parentJQueryFn,
+      Popup: FakePopup,
+      document: {
+        createElement: () => ({ nodeType: 1, setAttribute() {} }),
+        createElementNS: () => ({ nodeType: 1, setAttribute() {} }),
+        querySelectorAll: () => [],
+      },
+      postMessage(msg: Record<string, unknown>) {
+        posted.push(msg);
+      },
+    };
+    const sandboxWindow: Record<string, unknown> = {
+      parent: parentObj,
+      addEventListener(type: string, fn: (...args: unknown[]) => void) {
+        if (type === 'message') listeners.push(fn as (evt: { source: unknown; data: Record<string, unknown> }) => void);
+        if (type === 'pagehide') pagehideListeners.push(fn as () => void);
+      },
+      removeEventListener() {},
+      dispatchEvent() {},
+      setTimeout,
+      clearTimeout,
+      console,
+      URL,
+      Map,
+      WeakMap,
+      Set,
+      Promise,
+      Proxy,
+      Reflect,
+      Object,
+      Array,
+      JSON,
+      Date,
+      Math,
+      RegExp,
+      Error,
+      TypeError,
+      Number,
+      String,
+      Boolean,
+      structuredClone,
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {}, clear() {}, key: () => null, length: 0 },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {}, clear() {}, key: () => null, length: 0 },
+      document: {
+        readyState: 'complete',
+        addEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getElementById: () => null,
+        createElement: () => ({ nodeType: 1, style: {}, setAttribute() {}, appendChild() {} }),
+        createElementNS: () => ({ nodeType: 1, style: {}, setAttribute() {}, appendChild() {} }),
+        body: { appendChild() {} },
+        head: { appendChild() {} },
+      },
+      MutationObserver: class { observe() {} disconnect() {} },
+    };
+    sandboxWindow.window = sandboxWindow;
+    sandboxWindow.globalThis = sandboxWindow;
+    sandboxWindow.self = sandboxWindow;
+
+    const ctx = vm.createContext(sandboxWindow);
+    vm.runInContext(shimCode!, ctx);
+
+    // P0-2: window.parent is proxied, yet evt.source === parentObj (real HOST_PARENT) MUST still be accepted
+    expect(sandboxWindow.parent).not.toBe(parentObj);
+    const th = sandboxWindow.TavernHelper as Record<string, (...args: unknown[]) => unknown>;
+    let buttonClicked = 0;
+    th.eventOn('script_button::s1::Go', () => { buttonClicked++; });
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:scriptButtonClick', scriptId: 's1', buttonName: 'Go' } });
+    }
+    expect(buttonClicked).toBe(1);
+
+    // P0-2: prepareGeneration must reply instead of hanging 195s
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:prepareGeneration', requestId: 'prep-1', userText: 'hi', emitHostEvents: false } });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(posted.some((m) => m.type === 'tavern:prepareGenerationResult' && m.requestId === 'prep-1')).toBe(true);
+
+    // P1-1: parentProxy preserves constructor + static properties on window.parent.Popup
+    const proxiedParent = sandboxWindow.parent as { Popup: typeof FakePopup };
+    expect(proxiedParent.Popup.show.confirm()).toBe('confirmed');
+    expect(new proxiedParent.Popup('ok').arg).toBe('ok');
+
+    // P1-8: $(readyFn) does not mutate rootjQuerySingleton prototype
+    const jq = sandboxWindow.$ as (sel: unknown) => unknown;
+    const origProto = Object.getPrototypeOf(rootJQuerySingleton);
+    jq(() => {});
+    expect(Object.getPrototypeOf(rootJQuerySingleton)).toBe(origProto);
+
+    // P1-2: tavern:cardSync updates CHAR and statWriteScope().cardId
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:cardSync', cardId: 'card-b', charName: 'CharB', charData: { name: 'CharB' } } });
+    }
+    expect(th.getCurrentCharacterName()).toBe('CharB');
+
+    // P1-6: tavern:presetSync with activePresetData: null clears 'in_use'
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:presetSync', activePresetName: '', activePresetData: null } });
+    }
+    expect(() => th.getPreset('in_use')).toThrow(/No active preset loaded/);
+
+    // P1-4: pagehide cleans HOST_PARENT.TavernHelper when last runtime unloads
+    expect(parentObj.TavernHelper).toBe(th);
+    for (const fn of pagehideListeners) fn();
+    expect(parentObj.TavernHelper).toBeUndefined();
+  });
+
+  it('guards P1-7 in fromTavernPreset (canonical temperature priority, extension key deletion, script content backfill)', () => {
+    // 1. Canonical temperature wins over stale temp_openai
+    const updatedTemp = fromTavernPreset(
+      { temperature: 0.42, temp_openai: 0.85 } as unknown as Record<string, unknown>,
+      samplePreset,
+    );
+    expect(updatedTemp.samplingMeta.temperature).toBe(0.42);
+
+    // 2. Explicitly deleting a key from extensions removes it instead of resurrecting from base
+    const tp = toTavernPreset(samplePreset);
+    delete tp.extensions.my_panel_config;
+    const afterDelete = fromTavernPreset(tp as unknown as Record<string, unknown>, samplePreset);
+    expect(afterDelete.extensions?.my_panel_config).toBeUndefined();
+
+    // 3. Appending a new helper script with content while existing script has content: '' stub preserves base content
+    const tp2 = toTavernPreset(samplePreset);
+    tp2.extensions.tavern_helper?.scripts.push({
+      id: 'helper-2',
+      type: 'script',
+      name: 'New Helper',
+      enabled: true,
+      content: 'console.log("new");',
+    });
+    const afterAddScript = fromTavernPreset(tp2 as unknown as Record<string, unknown>, samplePreset);
+    expect(afterAddScript.tavernHelperScripts).toHaveLength(2);
+    expect(afterAddScript.tavernHelperScripts?.[0].content).toBe('console.log("hi");');
+    expect(afterAddScript.tavernHelperScripts?.[1].content).toBe('console.log("new");');
   });
 });
