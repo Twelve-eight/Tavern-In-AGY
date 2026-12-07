@@ -65,7 +65,9 @@ export function parsePresetJson(
   }
 
   const obj = raw as Record<string, unknown>;
-  const rawPrompts = Array.isArray(obj.prompts) ? (obj.prompts as Array<Record<string, unknown>>) : [];
+  const rawPrompts = Array.isArray(obj.prompts)
+    ? obj.prompts.filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object' && !Array.isArray(p))
+    : [];
   const promptMap = new Map<string, Record<string, unknown>>();
   for (const p of rawPrompts) {
     if (typeof p.identifier === 'string') {
@@ -75,14 +77,14 @@ export function parsePresetJson(
 
   // Pick canonical prompt_order (character_id 100001 is ST's global default, otherwise non-empty last)
   const promptOrders = Array.isArray(obj.prompt_order)
-    ? (obj.prompt_order as Array<Record<string, unknown>>)
+    ? obj.prompt_order.filter((po): po is Record<string, unknown> => Boolean(po) && typeof po === 'object' && !Array.isArray(po))
     : [];
   const targetOrderObj =
     promptOrders.find((po) => po.character_id === 100001 && Array.isArray(po.order) && po.order.length > 0) ??
     [...promptOrders].reverse().find((po) => Array.isArray(po.order) && po.order.length > 0) ??
     promptOrders[promptOrders.length - 1];
   const orderEntries = Array.isArray(targetOrderObj?.order)
-    ? (targetOrderObj.order as Array<Record<string, unknown>>)
+    ? targetOrderObj.order.filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object' && !Array.isArray(e))
     : [];
 
   const ordered: PresetPromptItem[] = [];
@@ -178,23 +180,25 @@ export function parsePresetJson(
   const origins = new Set<string>();
   const ext = obj.extensions as Record<string, unknown> | undefined;
   if (ext && Array.isArray(ext.regex_scripts)) {
-    for (const rs of ext.regex_scripts as Array<Record<string, unknown>>) {
-      const replaceString = String(rs.replaceString ?? '');
+    for (const rs of ext.regex_scripts as Array<unknown>) {
+      if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
+      const rx = rs as Record<string, unknown>;
+      const replaceString = String(rx.replaceString ?? '');
       extractOriginsFromText(replaceString, origins);
       regexScripts.push({
-        id: typeof rs.id === 'string' ? rs.id : undefined,
-        scriptName: String(rs.scriptName ?? 'Unnamed Regex'),
-        findRegex: String(rs.findRegex ?? ''),
+        id: typeof rx.id === 'string' ? rx.id : undefined,
+        scriptName: String(rx.scriptName ?? 'Unnamed Regex'),
+        findRegex: String(rx.findRegex ?? ''),
         replaceString,
-        disabled: Boolean(rs.disabled),
-        placement: Array.isArray(rs.placement) ? rs.placement.map(Number) : [],
-        trimStrings: Array.isArray(rs.trimStrings) ? rs.trimStrings.map(String) : undefined,
-        markdownOnly: Boolean(rs.markdownOnly),
-        promptOnly: Boolean(rs.promptOnly),
-        runOnEdit: Boolean(rs.runOnEdit),
-        minDepth: typeof rs.minDepth === 'number' ? rs.minDepth : null,
-        maxDepth: typeof rs.maxDepth === 'number' ? rs.maxDepth : null,
-        substituteRegex: typeof rs.substituteRegex === 'number' ? rs.substituteRegex : 0,
+        disabled: Boolean(rx.disabled),
+        placement: Array.isArray(rx.placement) ? rx.placement.map(Number) : [],
+        trimStrings: Array.isArray(rx.trimStrings) ? rx.trimStrings.map(String) : undefined,
+        markdownOnly: Boolean(rx.markdownOnly),
+        promptOnly: Boolean(rx.promptOnly),
+        runOnEdit: Boolean(rx.runOnEdit),
+        minDepth: typeof rx.minDepth === 'number' ? rx.minDepth : null,
+        maxDepth: typeof rx.maxDepth === 'number' ? rx.maxDepth : null,
+        substituteRegex: typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0,
       });
     }
   }
@@ -213,10 +217,22 @@ export function parsePresetJson(
       extraExt[k] = v;
     }
     const rawTh = ext.tavern_helper ?? ext.TavernHelper;
-    if (rawTh && typeof rawTh === 'object' && !Array.isArray(rawTh)) {
+    if (Array.isArray(rawTh)) {
+      const varsTuple = rawTh.find(
+        (entry) =>
+          Array.isArray(entry) &&
+          entry[0] === 'variables' &&
+          entry[1] &&
+          typeof entry[1] === 'object' &&
+          !Array.isArray(entry[1]),
+      ) as [string, Record<string, unknown>] | undefined;
+      if (varsTuple) {
+        extraExt.tavern_helper = { variables: { ...varsTuple[1] } };
+      }
+    } else if (rawTh && typeof rawTh === 'object') {
       const thObj = rawTh as Record<string, unknown>;
       if (thObj.variables && typeof thObj.variables === 'object' && !Array.isArray(thObj.variables)) {
-        extraExt.tavern_helper = { variables: thObj.variables };
+        extraExt.tavern_helper = { variables: { ...(thObj.variables as Record<string, unknown>) } };
       }
     }
     if (Object.keys(extraExt).length > 0) preservedExtensions = extraExt;
@@ -337,7 +353,7 @@ export function compilePreset(
   };
 
   for (const item of preset.prompts) {
-    if (!item.enabled) continue;
+    if (!item.enabled || item.unused) continue;
     enabledCount += 1;
 
     if (item.marker) {

@@ -246,8 +246,9 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
 
   it('handles cross-realm DOM nodes and Popup helpers safely', async () => {
     // Plain object mimicking a DOM node created inside a child iframe realm (fails `instanceof Node`)
-    const fakeIframeDiv = { nodeType: 1, nodeName: 'DIV' };
+    const fakeIframeDiv = { nodeType: 1, nodeName: 'DIV', cloneNode: () => ({}) };
     expect(isCrossRealmNode(fakeIframeDiv)).toBe(true);
+    expect(isCrossRealmNode({ nodeType: 1, nodeName: 'DIV' })).toBe(false);
     expect(isCrossRealmNode({ foo: 'bar' })).toBe(false);
     expect(POPUP_RESULT.CUSTOM1).toBe(1001);
     expect(POPUP_RESULT.CUSTOM9).toBe(1009);
@@ -320,7 +321,7 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     expect(shimCode).toBeTruthy();
 
     const posted: Array<Record<string, unknown>> = [];
-    const listeners: Array<(evt: { data: Record<string, unknown> }) => void> = [];
+    const listeners: Array<(evt: { source: unknown; data: Record<string, unknown> }) => void> = [];
     const parentObj: Record<string, unknown> = {
       postMessage(msg: Record<string, unknown>) {
         posted.push(msg);
@@ -329,6 +330,7 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
             const found = msg.name === 'Other Preset';
             for (const fn of listeners) {
               fn({
+                source: parentObj,
                 data: {
                   type: 'tavern:presetGetResponse',
                   requestId: msg.requestId,
@@ -344,6 +346,7 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
             const found = msg.scope === 'character' && msg.targetName === 'OtherChar';
             for (const fn of listeners) {
               fn({
+                source: parentObj,
                 data: {
                   type: 'tavern:regexGetResponse',
                   requestId: msg.requestId,
@@ -379,6 +382,7 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
           queueMicrotask(() => {
             for (const fn of listeners) {
               fn({
+                source: parentObj,
                 data: {
                   type: 'tavern:presetMutationResult',
                   requestId: msg.requestId,
@@ -394,7 +398,7 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     };
     const sandboxWindow: Record<string, unknown> = {
       parent: parentObj,
-      addEventListener(type: string, fn: (evt: { data: Record<string, unknown> }) => void) {
+      addEventListener(type: string, fn: (evt: { source: unknown; data: Record<string, unknown> }) => void) {
         if (type === 'message') listeners.push(fn);
       },
       removeEventListener() {},
@@ -735,5 +739,178 @@ describe('TavernHelper preset, regex, and standalone script compatibility', () =
     expect(afterAddScript.tavernHelperScripts).toHaveLength(2);
     expect(afterAddScript.tavernHelperScripts?.[0].content).toBe('console.log("hi");');
     expect(afterAddScript.tavernHelperScripts?.[1].content).toBe('console.log("new");');
+  });
+
+  it('guards B2/B4/M1/M2/M3/M5/M6/m1/m2/m3 regressions in Core parsers and compat converters', async () => {
+    const { compilePreset } = await import('../src/core/preset-parser.js');
+    const { applyRegexScripts } = await import('../src/core/regex-engine.js');
+    const { defaultTavernPresetSettings, convertTavernRegexList } = await import('../src/core/tavern-helper-compat.js');
+
+    // B2: toggle enabled=false, clear scripts=[], and clone via fallbackHelperScripts
+    const tpToggle = toTavernPreset(samplePreset);
+    tpToggle.extensions.tavern_helper!.scripts[0].enabled = false;
+    const toggled = fromTavernPreset(tpToggle as unknown as Record<string, unknown>, samplePreset);
+    expect(toggled.tavernHelperScripts).toHaveLength(1);
+    expect(toggled.tavernHelperScripts?.[0].enabled).toBe(false);
+    expect(toggled.tavernHelperScripts?.[0].content).toBe('console.log("hi");');
+
+    const tpClear = toTavernPreset(samplePreset);
+    tpClear.extensions.tavern_helper!.scripts = [];
+    const cleared = fromTavernPreset(tpClear as unknown as Record<string, unknown>, samplePreset);
+    expect(cleared.tavernHelperScripts).toEqual([]);
+
+    const tpClone = toTavernPreset(samplePreset);
+    const cloned = fromTavernPreset(tpClone as unknown as Record<string, unknown>, undefined, {
+      name: 'Cloned Preset',
+      fallbackHelperScripts: samplePreset.tavernHelperScripts,
+    });
+    expect(cloned.tavernHelperScripts?.[0].content).toBe('console.log("hi");');
+
+    // External direct script import still rejects empty content
+    expect(() =>
+      parseHelperScriptImportJson({ type: 'script', name: 'Empty', content: '', enabled: true }),
+    ).toThrow('没有有效的酒馆助手脚本');
+
+    // B4: legacy regex without id and placement: [] wildcard round-trips losslessly
+    const legacyRx: RegexScript = {
+      scriptName: 'Legacy Wildcard',
+      findRegex: '/foo/g',
+      replaceString: 'bar',
+      disabled: false,
+      placement: [],
+      markdownOnly: true,
+      promptOnly: false,
+      minDepth: null,
+      maxDepth: null,
+      substituteRegex: 1,
+    };
+    const tr = toTavernRegex(legacyRx, 0);
+    expect(tr.id).toBe('regex-0');
+    const [restoredLegacy] = convertTavernRegexList([tr], [legacyRx]);
+    expect(restoredLegacy.id).toBeUndefined();
+    expect(restoredLegacy.substituteRegex).toBe(1);
+    expect(restoredLegacy.strictPlacement).toBeUndefined();
+    expect(applyRegexScripts('foo', [restoredLegacy], { placement: 2, target: 'display', depth: 0 })).toBe('bar');
+
+    // Partial TavernRegex update without `source` inherits fallback.placement
+    const partialRestored = fromTavernRegex(
+      { id: 'rx-1', enabled: false } as unknown as Record<string, unknown>,
+      samplePreset.regexScripts[0],
+    );
+    expect(partialRestored.placement).toEqual([2, 6]);
+    expect(partialRestored.strictPlacement).toBeUndefined();
+
+    // M1: same-ms preset creation produces unique IDs
+    const createdA = fromTavernPreset({ settings: {} } as Record<string, unknown>, undefined, { name: 'A' });
+    const createdB = fromTavernPreset({ settings: {} } as Record<string, unknown>, undefined, { name: 'B' });
+    expect(createdA.id).not.toBe(createdB.id);
+
+    // M2: compilePreset skips unused prompts even if enabled is true
+    const splitBrainPreset: Preset = {
+      ...samplePreset,
+      prompts: [
+        ...samplePreset.prompts.slice(0, 2),
+        { ...samplePreset.prompts[3], enabled: true, unused: true },
+      ],
+    };
+    const compiled = compilePreset(splitBrainPreset, { userName: 'U', charName: 'C', vars: {} });
+    expect(compiled.staticText).not.toContain('Dormant template');
+    expect(compiled.postHistoryText).not.toContain('Dormant template');
+
+    // M3: numOr and namesBehaviorToPrefix reject null / "" / whitespace / boolean
+    const coerced = defaultTavernPresetSettings({
+      seed: null,
+      temperature: '',
+      openai_max_context: '   ',
+      top_p: false,
+      names_behavior: null,
+    });
+    expect(coerced.seed).toBe(-1);
+    expect(coerced.temperature).toBe(1);
+    expect(coerced.max_context).toBe(200000);
+    expect(coerced.top_p).toBe(1);
+    expect(coerced.character_name_prefix).toBe('none');
+
+    // M5: null array items do not throw TypeError
+    expect(() =>
+      parsePresetJson({
+        prompts: [null, { identifier: 'main', name: 'Main', role: 'system', content: 'ok' }],
+        prompt_order: [null, { character_id: 100001, order: [null, { identifier: 'main', enabled: true }] }],
+        extensions: { regex_scripts: [null] },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      fromTavernPreset({
+        prompts: [null] as unknown as [],
+        prompts_unused: [null] as unknown as [],
+        extensions: { regex_scripts: [null] as unknown as [] },
+      } as Record<string, unknown>),
+    ).not.toThrow();
+
+    // M6: parsePresetJson preserves info/data on helper scripts and tuple tavern_helper variables
+    const importedTuplePreset = parsePresetJson({
+      prompts: [{ identifier: 'main', name: 'Main', role: 'system', content: 'hi' }],
+      extensions: {
+        tavern_helper: [
+          ['scripts', [{ id: 's1', name: 'S1', content: 'x()', info: 'script-info', data: { k: 42 }, button: { buttons: [{ name: 'Run' }] } }]],
+          ['variables', { mode: 'turbo' }],
+        ],
+      },
+    });
+    expect(importedTuplePreset.tavernHelperScripts?.[0].info).toBe('script-info');
+    expect(importedTuplePreset.tavernHelperScripts?.[0].data).toEqual({ k: 42 });
+    expect(importedTuplePreset.tavernHelperScripts?.[0].button?.enabled).toBe(true);
+    expect((importedTuplePreset.extensions?.tavern_helper as Record<string, unknown>)?.variables).toEqual({ mode: 'turbo' });
+
+    // m1: custom marker: true survives round-trip
+    const markerPreset: Preset = {
+      ...samplePreset,
+      prompts: [
+        {
+          identifier: 'custom_marker',
+          name: 'Custom Marker',
+          role: 'system',
+          content: '',
+          enabled: true,
+          marker: true,
+          injectionPosition: 0,
+          injectionDepth: 4,
+          injectionOrder: 100,
+          isSectionHeader: false,
+        },
+      ],
+    };
+    const roundTrippedMarker = fromTavernPreset(
+      toTavernPreset(markerPreset) as unknown as Record<string, unknown>,
+      markerPreset,
+    );
+    expect(roundTrippedMarker.prompts[0].marker).toBe(true);
+
+    // m2: isHelperScriptImportJson rejects standalone prompt / lorebook entries
+    expect(
+      isHelperScriptImportJson({ identifier: 'main', role: 'system', name: 'Main', content: 'hi', enabled: true }),
+    ).toBe(false);
+    expect(
+      isHelperScriptImportJson({ uid: 1, keys: ['dragon'], name: 'Dragon', content: 'lore', enabled: true }),
+    ).toBe(false);
+
+    // m3: updating canonical keys cleans stale legacy aliases in samplingMeta
+    const withStaleMeta: Preset = {
+      ...samplePreset,
+      samplingMeta: {
+        ...samplePreset.samplingMeta,
+        temp_openai: 0.99,
+        allow_sending_images: 'high',
+      },
+    };
+    const cleaned = fromTavernPreset(
+      { temperature: 0.5, image_inlining: false } as unknown as Record<string, unknown>,
+      withStaleMeta,
+    );
+    expect(cleaned.samplingMeta.temperature).toBe(0.5);
+    expect(cleaned.samplingMeta.temp_openai).toBeUndefined();
+    expect(cleaned.samplingMeta.image_inlining).toBe(false);
+    expect(cleaned.samplingMeta.allow_sending_images).toBeUndefined();
+    expect(defaultTavernPresetSettings(cleaned.samplingMeta).allow_sending_images).toBe('disabled');
   });
 });

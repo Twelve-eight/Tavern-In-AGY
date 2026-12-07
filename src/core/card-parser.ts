@@ -69,10 +69,12 @@ export function extractTavernHelperScripts(
     if (depth > 10 || !Array.isArray(list)) return;
     for (const item of list) {
       const idx = nextIdx++;
-      if (!item || typeof item !== 'object') continue;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
       const payload =
-        rec.value && typeof rec.value === 'object' ? (rec.value as Record<string, unknown>) : rec;
+        rec.value && typeof rec.value === 'object' && !Array.isArray(rec.value)
+          ? (rec.value as Record<string, unknown>)
+          : rec;
       const itemEnabled = parentEnabled && payload.enabled !== false;
 
       const isFolder =
@@ -95,13 +97,20 @@ export function extractTavernHelperScripts(
       if (origins) extractOriginsFromText(content, origins);
       const id = [payload.id, rec.id].find((v): v is string => typeof v === 'string' && !!v.trim());
       const rawButton = payload.button as Record<string, unknown> | undefined;
+      const info = typeof payload.info === 'string' ? payload.info : undefined;
+      const dataObj =
+        payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+          ? (payload.data as Record<string, unknown>)
+          : undefined;
       out.push({
         id: id ?? `script-${idx}`,
         name: String(payload.name ?? 'Unnamed Script'),
         content,
         enabled: itemEnabled,
-        ...(rawButton && typeof rawButton === 'object' ? {
-          button: { enabled: Boolean(rawButton.enabled), buttons: normalizeScriptButtons(rawButton.buttons) },
+        ...(info !== undefined ? { info } : {}),
+        ...(dataObj ? { data: dataObj } : {}),
+        ...(rawButton && typeof rawButton === 'object' && !Array.isArray(rawButton) ? {
+          button: { enabled: rawButton.enabled !== false, buttons: normalizeScriptButtons(rawButton.buttons) },
         } : {}),
       });
     }
@@ -203,22 +212,24 @@ export function parseCharacterCardJson(
   const origins = new Set<string>();
   const regexScripts: RegexScript[] = [];
   if (Array.isArray(ext.regex_scripts)) {
-    for (const rs of ext.regex_scripts as Array<Record<string, unknown>>) {
-      const replaceString = String(rs.replaceString ?? '');
+    for (const rs of ext.regex_scripts as Array<unknown>) {
+      if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
+      const rx = rs as Record<string, unknown>;
+      const replaceString = String(rx.replaceString ?? '');
       extractOriginsFromText(replaceString, origins);
       regexScripts.push({
-        id: typeof rs.id === 'string' ? rs.id : undefined,
-        scriptName: String(rs.scriptName ?? 'Unnamed Regex'),
-        findRegex: String(rs.findRegex ?? ''),
+        id: typeof rx.id === 'string' ? rx.id : undefined,
+        scriptName: String(rx.scriptName ?? 'Unnamed Regex'),
+        findRegex: String(rx.findRegex ?? ''),
         replaceString,
-        disabled: Boolean(rs.disabled),
-        placement: Array.isArray(rs.placement) ? rs.placement.map(Number) : [],
-        trimStrings: Array.isArray(rs.trimStrings) ? rs.trimStrings.map(String) : undefined,
-        markdownOnly: Boolean(rs.markdownOnly),
-        promptOnly: Boolean(rs.promptOnly),
-        minDepth: typeof rs.minDepth === 'number' ? rs.minDepth : null,
-        maxDepth: typeof rs.maxDepth === 'number' ? rs.maxDepth : null,
-        substituteRegex: typeof rs.substituteRegex === 'number' ? rs.substituteRegex : 0,
+        disabled: Boolean(rx.disabled),
+        placement: Array.isArray(rx.placement) ? rx.placement.map(Number) : [],
+        trimStrings: Array.isArray(rx.trimStrings) ? rx.trimStrings.map(String) : undefined,
+        markdownOnly: Boolean(rx.markdownOnly),
+        promptOnly: Boolean(rx.promptOnly),
+        minDepth: typeof rx.minDepth === 'number' ? rx.minDepth : null,
+        maxDepth: typeof rx.maxDepth === 'number' ? rx.maxDepth : null,
+        substituteRegex: typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0,
       });
     }
   }

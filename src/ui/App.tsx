@@ -3,7 +3,6 @@ import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
 import * as jsYaml from 'js-yaml';
-import jquery from 'jquery';
 import type { MemoryPluginConfig, RegexScript, ScriptInjectedPrompt, TavernHelperScript, TavernHelperScriptButton } from '../core/types';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
@@ -11,7 +10,7 @@ import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type Worldbo
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
-import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
+import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES, type FunctionToolDefinition } from './st-context';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './st-popup';
 import { createHostToastr, type HostToastrOptions, type ToastLevel } from './st-host-toast';
 import { isHelperScriptImportJson } from '../core/tavern-helper-compat';
@@ -28,6 +27,7 @@ import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import {
+  ensureHostJQuery,
   isProseBeautifierScript,
   type SandboxMessageMutator,
   type SandboxMessageOp,
@@ -39,11 +39,44 @@ import {
 import { unpackCharacterCardPng } from './png-unpack';
 
 const hostToastr = createHostToastr();
+const utf8Encoder = new TextEncoder();
+const utf8ByteLength = (str: string): number => utf8Encoder.encode(str).length;
+
+/**
+ * Verifies that an incoming `postMessage` event comes from either the host window itself
+ * or a managed `<iframe>` currently mounted inside the host document.
+ * Opaque prose sandboxes (missing `allow-same-origin` or tagged `data-tavern-opaque-prose`)
+ * are rejected whenever `allowOpaqueProse` is `false`.
+ */
+export function isManagedIframeSource(
+  source: MessageEventSource | null,
+  options: { allowOpaqueProse: boolean },
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
+  hostWin: Window | undefined = typeof window !== 'undefined' ? window : undefined,
+): boolean {
+  if (!source) return false;
+  if (hostWin && source === hostWin) return true;
+  if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+  const frames = doc.querySelectorAll('iframe');
+  for (let i = 0; i < frames.length; i += 1) {
+    const frame = frames[i];
+    if (frame.contentWindow === source) {
+      const sandboxAttr = frame.getAttribute('sandbox');
+      const isOpaqueProse =
+        frame.hasAttribute('data-tavern-opaque-prose') ||
+        (sandboxAttr !== null && !sandboxAttr.split(/\s+/).includes('allow-same-origin'));
+      if (isOpaqueProse && !options.allowOpaqueProse) {
+        return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
 
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
-  if (typeof w.jQuery !== 'function') w.jQuery = jquery;
-  if (typeof w.$ !== 'function') w.$ = jquery;
+  // Internal library handles read by same-origin sandbox iframes; never pollute public host globals unconditionally.
   w.__TAVERN_ZOD4__ = zod4;
   w.__TAVERN_LODASH__ = lodash;
   w.__TAVERN_YAML__ = {
@@ -51,10 +84,6 @@ if (typeof window !== 'undefined') {
     parse: jsYaml.load,
     stringify: jsYaml.dump,
   };
-  if (!w._) w._ = lodash;
-  if (!w.z) w.z = zod4;
-  if (!w.YAML) w.YAML = w.__TAVERN_YAML__;
-  if (!w.toastr) w.toastr = hostToastr;
 }
 
 interface EmbeddedLoreEntrySummary {
@@ -180,6 +209,7 @@ interface HistoryPage {
 interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
+  allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
   activeCardId: string | null;
@@ -295,7 +325,11 @@ export function AppView() {
   }, [helperNotice]);
   const [presetSearch, setPresetSearch] = useState('');
   const [showGlobalHelperList, setShowGlobalHelperList] = useState(true);
+  const [confirmDeleteGlobalKey, setConfirmDeleteGlobalKey] = useState<string | null>(null);
   const [showExtMenu, setShowExtMenu] = useState(false);
+  const [extMenuHasChildren, setExtMenuHasChildren] = useState(false);
+  const extMenuRef = useRef<HTMLDivElement | null>(null);
+  const extMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const presetCacheRef = useRef<Map<string, Record<string, unknown>>>(new Map());
   const presetWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const presetRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -329,6 +363,7 @@ export function AppView() {
   const [buttonOverrides, setButtonOverrides] = useState(() => new Map<string, TavernHelperScriptButton[]>());
   const [newOrigins, setNewOrigins] = useState<string[]>([]);
   const [pendingProxySetting, setPendingProxySetting] = useState<boolean | null>(null);
+  const [pendingHostDomSetting, setPendingHostDomSetting] = useState<boolean | null>(null);
   const proxyScope = JSON.stringify([data?.config.activeCardId, data?.activeChatSlot]);
   const generationSequence = useRef(0);
   const [generationReceipt, setGenerationReceipt] = useState<{
@@ -363,10 +398,33 @@ export function AppView() {
   );
   const completionSettingsRef = useRef<Record<string, unknown>>({});
   const toolRegistry = useMemo(() => createFunctionToolRegistry(() => completionSettingsRef.current), []);
+  const toolOwnersRef = useRef(new Map<string, 'global' | 'scoped'>());
+  const clearToolPartition = useCallback((partition: 'global' | 'scoped') => {
+    for (const [name, owner] of Array.from(toolOwnersRef.current.entries())) {
+      if (owner === partition) {
+        toolRegistry.unregisterFunctionTool(name);
+        toolOwnersRef.current.delete(name);
+      }
+    }
+  }, [toolRegistry]);
+  const makeScopedToolApi = useCallback((partition: 'global' | 'scoped') => ({
+    registerFunctionTool: (definition: FunctionToolDefinition) => {
+      const registered = toolRegistry.registerFunctionTool(definition);
+      toolOwnersRef.current.set(registered.name, partition);
+      return registered;
+    },
+    unregisterFunctionTool: (name: string) => {
+      toolOwnersRef.current.delete(name);
+      toolRegistry.unregisterFunctionTool(name);
+    },
+  }), [toolRegistry]);
   const worldbookCacheRef = useRef(new Map<string, Promise<unknown>>());
-  const handleButtonsSync = useCallback((id: string, buttons: TavernHelperScriptButton[]) => {
-    setButtonOverrides(previous => new Map(previous).set(id, buttons));
-  }, []);
+  const handleButtonsSync = useCallback(
+    (id: string, buttons: TavernHelperScriptButton[], scopeMode: 'scoped' | 'global' = 'scoped') => {
+      setButtonOverrides(previous => new Map(previous).set(`${scopeMode}:${id}`, buttons));
+    },
+    [],
+  );
   const handleApiProxy = useCallback<SandboxApiProxy>(async (mode, payload, signal) => {
     const sequence = mode === 'generate' ? ++generationSequence.current : undefined;
     if (sequence !== undefined) setGenerationReceipt(null);
@@ -720,18 +778,23 @@ export function AppView() {
   async function stageUploadText(
     text: string,
     label: string,
+    options?: { silent?: boolean },
   ): Promise<{ jsonText?: string; uploadId?: string } | null> {
-    const CHUNK_SIZE = 384 * 1024;
-    if (text.length <= CHUNK_SIZE) {
+    const CHUNK_BYTES = 384 * 1024;
+    if (utf8ByteLength(text) < CHUNK_BYTES) {
       return { jsonText: text };
     }
     const app = appRef.current;
     if (!app) return null;
+    // Slice at 128k UTF-16 code units so each chunk stays <= 384 KiB even for 3-byte CJK UTF-8.
+    const CHUNK_CHARS = 128 * 1024;
     const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const totalChunks = Math.ceil(text.length / CHUNK_SIZE);
+    const totalChunks = Math.ceil(text.length / CHUNK_CHARS);
     for (let i = 0; i < totalChunks; i += 1) {
-      setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
-      const slice = text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+      if (!options?.silent) {
+        setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
+      }
+      const slice = text.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS);
       try {
         const res = await callAppTool(app, 'story_app_upload_chunk', {
           uploadId,
@@ -740,16 +803,20 @@ export function AppView() {
           data: slice,
         });
         if (res?.isError) {
-          const errText =
-            (res.content ?? [])
-              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
-              .filter(Boolean)
-              .join(' ') || '分片上传失败';
-          setStatusMsg(`上传失败: ${errText}`);
+          if (!options?.silent) {
+            const errText =
+              (res.content ?? [])
+                .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+                .filter(Boolean)
+                .join(' ') || '分片上传失败';
+            setStatusMsg(`上传失败: ${errText}`);
+          }
           return null;
         }
       } catch (err) {
-        setStatusMsg(`分片上传失败 (${i + 1}/${totalChunks}): ${String(err)}`);
+        if (!options?.silent) {
+          setStatusMsg(`分片上传失败 (${i + 1}/${totalChunks}): ${String(err)}`);
+        }
         return null;
       }
     }
@@ -783,14 +850,23 @@ export function AppView() {
       if (runScopedPrep || runGlobalPrep) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
         try {
-          const [globalPrompts, scopedPrompts] = await Promise.all([
+          // Run global runtime first, then forward its injected prompts serially into scoped runtime
+          // with non-colliding ID prefixes (`global-request-` vs `scoped-request-`).
+          const globalPrompts =
             runGlobalPrep && globalRuntimeRef.current
-              ? globalRuntimeRef.current.prepareGeneration(text, 'normal', true).catch(() => [])
-              : Promise.resolve([]),
+              ? await globalRuntimeRef.current
+                  .prepareGeneration(text, 'normal', true, { idPrefix: 'global-request-' })
+                  .catch(() => [])
+              : [];
+          const scopedPrompts =
             runScopedPrep && runtimeRef.current
-              ? runtimeRef.current.prepareGeneration(text, 'normal', !runGlobalPrep).catch(() => [])
-              : Promise.resolve([]),
-          ]);
+              ? await runtimeRef.current
+                  .prepareGeneration(text, 'normal', !runGlobalPrep, {
+                    priorPrompts: globalPrompts,
+                    idPrefix: 'scoped-request-',
+                  })
+                  .catch(() => [])
+              : [];
           injectedPrompts = [...globalPrompts, ...scopedPrompts];
         } catch {
           injectedPrompts = [];
@@ -1361,7 +1437,8 @@ export function AppView() {
     } : current);
     await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, name, fresh.entries);
   }
-  const readContext = () => {
+  const allowHostDomHelperMount = Boolean(data?.config.allowHostDomHelperMount);
+  const readContext = (scopeMode: 'global' | 'scoped' = 'scoped') => {
     const chatId = data?.activeChatSlot || 'default';
     const name1 = data?.config.userName || 'User';
     const name2 = activeCard?.name || 'Character';
@@ -1381,6 +1458,7 @@ export function AppView() {
       chatBuffer.splice(0, chatBuffer.length, ...storedChat);
       if (draft) chatBuffer.push({ name: name1, is_user: true, is_system: false, mes: draft, message: draft });
     }
+    const scopedTools = makeScopedToolApi(scopeMode);
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
@@ -1397,7 +1475,7 @@ export function AppView() {
       },
       eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
       mainApi: 'openai',
-      POPUP_TYPE, POPUP_RESULT, Popup, callGenericPopup,
+      ...(allowHostDomHelperMount ? { POPUP_TYPE, POPUP_RESULT, Popup, callGenericPopup } : {}),
       getPresetManager: () =>
         (window as unknown as { __tavernPresetManager?: unknown }).__tavernPresetManager ?? {
           apiId: 'openai',
@@ -1414,8 +1492,8 @@ export function AppView() {
           selectPreset: (name: string) => { void handleLoadPreset(name); return true; },
         },
       ToolManager: toolRegistry.ToolManager,
-      registerFunctionTool: toolRegistry.registerFunctionTool,
-      unregisterFunctionTool: toolRegistry.unregisterFunctionTool,
+      registerFunctionTool: scopedTools.registerFunctionTool,
+      unregisterFunctionTool: scopedTools.unregisterFunctionTool,
       canPerformToolCalls: toolRegistry.canPerformToolCalls,
     };
   };
@@ -1429,31 +1507,76 @@ export function AppView() {
       POPUP_TYPE?: typeof POPUP_TYPE;
       POPUP_RESULT?: typeof POPUP_RESULT;
       __tavernPresetCache?: Map<string, Record<string, unknown>>;
+      toastr?: ReturnType<typeof createHostToastr>;
+      $?: unknown;
+      jQuery?: unknown;
+      _?: unknown;
+      z?: unknown;
+      YAML?: unknown;
     };
-    const previous = host.SillyTavern;
+    const previousSt = host.SillyTavern;
+    const previousPopup = host.Popup;
+    const previousCallGenericPopup = host.callGenericPopup;
+    const previousPopupType = host.POPUP_TYPE;
+    const previousPopupResult = host.POPUP_RESULT;
+    const previousPresetCache = host.__tavernPresetCache;
+    const previousToastr = host.toastr;
+    const previousDollar = host.$;
+    const previousJQuery = host.jQuery;
+    const previousLodash = host._;
+    const previousZod = host.z;
+    const previousYaml = host.YAML;
     const originalFetch = window.fetch;
-    host.SillyTavern = {
-      getContext: () => contextReader.current(),
-      POPUP_TYPE,
-      POPUP_RESULT,
-      Popup,
-      callGenericPopup,
-      getPresetManager: () => contextReader.current().getPresetManager(),
-    };
-    host.Popup = Popup;
-    host.callGenericPopup = callGenericPopup;
-    host.POPUP_TYPE = POPUP_TYPE;
-    host.POPUP_RESULT = POPUP_RESULT;
+
+    let installedHostDomGlobals = false;
+    if (allowHostDomHelperMount) {
+      installedHostDomGlobals = true;
+      ensureHostJQuery();
+      host.SillyTavern = {
+        getContext: (scopeMode?: 'global' | 'scoped') => contextReader.current(scopeMode),
+        POPUP_TYPE,
+        POPUP_RESULT,
+        Popup,
+        callGenericPopup,
+        getPresetManager: () => contextReader.current().getPresetManager(),
+      };
+      host.Popup = Popup;
+      host.callGenericPopup = callGenericPopup;
+      host.POPUP_TYPE = POPUP_TYPE;
+      host.POPUP_RESULT = POPUP_RESULT;
+      host.toastr = hostToastr;
+      if (!host._) host._ = lodash;
+      if (!host.z) host.z = zod4;
+      if (!host.YAML) host.YAML = (host as unknown as Record<string, unknown>).__TAVERN_YAML__;
+    } else {
+      host.SillyTavern = {
+        getContext: (scopeMode?: 'global' | 'scoped') => contextReader.current(scopeMode),
+        getPresetManager: () => contextReader.current().getPresetManager(),
+      };
+    }
     host.__tavernPresetCache = presetCacheRef.current;
     const worldFetch = createWorldInfoFetch(originalFetch.bind(window), name => contextReader.current().loadWorldInfo(name), document.baseURI);
     window.fetch = createChatApiFetch(worldFetch, handleApiProxy, document.baseURI);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
     return () => {
       uninstallExportBridge();
-      if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
+      if (previousSt !== undefined) host.SillyTavern = previousSt; else delete host.SillyTavern;
+      if (previousPresetCache !== undefined) host.__tavernPresetCache = previousPresetCache; else delete host.__tavernPresetCache;
+      if (installedHostDomGlobals) {
+        if (previousPopup !== undefined) host.Popup = previousPopup; else delete host.Popup;
+        if (previousCallGenericPopup !== undefined) host.callGenericPopup = previousCallGenericPopup; else delete host.callGenericPopup;
+        if (previousPopupType !== undefined) host.POPUP_TYPE = previousPopupType; else delete host.POPUP_TYPE;
+        if (previousPopupResult !== undefined) host.POPUP_RESULT = previousPopupResult; else delete host.POPUP_RESULT;
+        if (previousToastr !== undefined) host.toastr = previousToastr; else delete host.toastr;
+        if (previousDollar !== undefined) host.$ = previousDollar; else delete host.$;
+        if (previousJQuery !== undefined) host.jQuery = previousJQuery; else delete host.jQuery;
+        if (previousLodash !== undefined) host._ = previousLodash; else delete host._;
+        if (previousZod !== undefined) host.z = previousZod; else delete host.z;
+        if (previousYaml !== undefined) host.YAML = previousYaml; else delete host.YAML;
+      }
       window.fetch = originalFetch;
     };
-  }, [handleApiProxy, handleExportFile]);
+  }, [handleApiProxy, handleExportFile, allowHostDomHelperMount]);
 
   const globalHelperSig = useMemo(() => JSON.stringify(data?.globalHelperScripts), [data?.globalHelperScripts]);
   const scopedHelperSig = useMemo(() => {
@@ -1468,34 +1591,44 @@ export function AppView() {
     setCardFrontend(null);
     setMvuSchemaCount(0);
     setScriptErrors([]);
-    toolRegistry.clear();
-  }, [scopedHelperSig, toolRegistry]);
+    clearToolPartition('scoped');
+  }, [scopedHelperSig, clearToolPartition]);
   useEffect(() => {
     return () => {
-      toolRegistry.clear();
+      clearToolPartition('scoped');
     };
-  }, [scopedHelperSig, runtimeRevision, toolRegistry]);
+  }, [scopedHelperSig, runtimeRevision, clearToolPartition]);
+  useEffect(() => {
+    return () => {
+      clearToolPartition('global');
+    };
+  }, [globalHelperSig, runtimeRevision, clearToolPartition]);
   useEffect(() => {
     worldbookCacheRef.current.clear();
   }, [cardKey]);
-  // Only clear scoped script dynamic buttons on card/preset switch; preserve persistent global script buttons!
+  // Partition buttonOverrides by `${scopeMode}:${scriptId}` so UUID global scripts clean accurately.
   useEffect(() => {
-    const globalIds = new Set((data?.globalHelperScripts ?? []).map((s) => s.id).filter(Boolean));
     setButtonOverrides((prev) => {
       const next = new Map<string, TavernHelperScriptButton[]>();
       prev.forEach((v, k) => {
-        if (globalIds.has(k)) next.set(k, v);
+        if (k.startsWith('global:')) next.set(k, v);
       });
       return next;
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopedHelperSig, data?.config.userName]);
   useEffect(() => {
-    const validGlobalIds = new Set((data?.globalHelperScripts ?? []).map((s) => s.id).filter(Boolean));
+    const validGlobalIds = new Set(
+      (data?.globalHelperScripts ?? []).filter((s) => s.enabled && s.id).map((s) => s.id as string),
+    );
     setButtonOverrides((prev) => {
       const next = new Map<string, TavernHelperScriptButton[]>();
       prev.forEach((v, k) => {
-        if (!k.startsWith('global-') || validGlobalIds.has(k)) next.set(k, v);
+        if (!k.startsWith('global:')) {
+          next.set(k, v);
+        } else {
+          const scriptId = k.slice('global:'.length);
+          if (validGlobalIds.has(scriptId)) next.set(k, v);
+        }
       });
       return next;
     });
@@ -1509,7 +1642,7 @@ export function AppView() {
   }, [frontend]);
 
   // Auto-load card/preset/global helper scripts in the background so MVU Zod schemas and preset panels activate automatically.
-  // Reuses cached script contents via `skipScriptIds` verified by `contentHash` + `charLength` so multi-MB global scripts transfer once.
+  // Sends `skipScriptHashes: Record<string, string>` so the server verifies real-time SHA-1 match before omitting content.
   useEffect(() => {
     const needsFrontend =
       Boolean(activeCard?.hasHelperScripts) ||
@@ -1528,7 +1661,6 @@ export function AppView() {
     const app = appRef.current;
     if (!app) return;
 
-    // Only skip script IDs that have explicit stable ids AND matching contentHash + charLength
     const expectedMeta = new Map<string, { charLength: number; contentHash?: string }>();
     for (const summary of [
       ...(data?.globalHelperScripts ?? []),
@@ -1539,7 +1671,7 @@ export function AppView() {
         expectedMeta.set(summary.id, { charLength: summary.charLength, contentHash: summary.contentHash });
       }
     }
-    const skipScriptIds: string[] = [];
+    const skipScriptHashes: Record<string, string> = {};
     for (const [id, entry] of scriptContentCacheRef.current.entries()) {
       const expected = expectedMeta.get(id);
       if (
@@ -1548,44 +1680,57 @@ export function AppView() {
         expected.contentHash &&
         expected.contentHash === entry.contentHash
       ) {
-        skipScriptIds.push(id);
+        skipScriptHashes[id] = entry.contentHash;
       }
     }
 
-    callAppTool(app, 'story_app_get_card_frontend', {
-      cardId: activeCard?.id,
-      ...(skipScriptIds.length > 0 ? { skipScriptIds } : {}),
-    })
-      .then((res) => {
-        if (cancelled || res?.isError) return;
-        const sc = res?.structuredContent as CardFrontendPayload | undefined;
-        if (sc) {
-          const hydratedScripts = (sc.helperScripts ?? []).map((script) => {
-            if (script.omittedContent && script.id) {
-              const cached = scriptContentCacheRef.current.get(script.id);
-              if (cached) return { ...script, content: cached.content, omittedContent: false };
-            } else if (script.id && typeof script.content === 'string') {
-              const meta = expectedMeta.get(script.id);
-              scriptContentCacheRef.current.set(script.id, {
-                content: script.content,
-                charLength: script.content.length,
-                contentHash: meta?.contentHash,
-              });
-            }
-            return script;
-          });
-          const hydratedPayload: CardFrontendPayload = { ...sc, helperScripts: hydratedScripts };
-          if (sc.activePresetName && sc.activePresetData) {
-            presetCacheRef.current.set(sc.activePresetName, sc.activePresetData);
-          }
-          setCardFrontend(hydratedPayload);
-          const globalScripts = hydratedScripts.filter((s) => s.source === 'global');
-          setGlobalFrontend(globalScripts.length > 0 ? { ...hydratedPayload, helperScripts: globalScripts } : null);
-        }
-      })
-      .catch(() => {
-        // ignore transient errors
+    const fetchFrontend = async (allowSkip: boolean) => {
+      const res = await callAppTool(app, 'story_app_get_card_frontend', {
+        cardId: activeCard?.id,
+        ...(allowSkip && Object.keys(skipScriptHashes).length > 0 ? { skipScriptHashes } : {}),
       });
+      if (cancelled || res?.isError) return;
+      const sc = res?.structuredContent as CardFrontendPayload | undefined;
+      if (!sc) return;
+      let cacheMissed = false;
+      const hydratedScripts = (sc.helperScripts ?? []).map((script) => {
+        const meta = script.id ? expectedMeta.get(script.id) : undefined;
+        if (script.omittedContent && script.id) {
+          const cached = scriptContentCacheRef.current.get(script.id);
+          const hashMatches = !script.contentHash || !cached?.contentHash || script.contentHash === cached.contentHash;
+          if (cached && hashMatches) {
+            return { ...script, content: cached.content, contentHash: cached.contentHash, omittedContent: false };
+          }
+          cacheMissed = true;
+          return script;
+        }
+        if (script.id && typeof script.content === 'string') {
+          const contentHash = script.contentHash ?? meta?.contentHash;
+          scriptContentCacheRef.current.set(script.id, {
+            content: script.content,
+            charLength: script.content.length,
+            contentHash,
+          });
+          return { ...script, contentHash };
+        }
+        return script;
+      });
+      if (cacheMissed && allowSkip) {
+        await fetchFrontend(false);
+        return;
+      }
+      const hydratedPayload: CardFrontendPayload = { ...sc, helperScripts: hydratedScripts };
+      if (sc.activePresetName && sc.activePresetData) {
+        presetCacheRef.current.set(sc.activePresetName, sc.activePresetData);
+      }
+      setCardFrontend(hydratedPayload);
+      const globalScripts = hydratedScripts.filter((s) => s.source === 'global');
+      setGlobalFrontend(globalScripts.length > 0 ? { ...hydratedPayload, helperScripts: globalScripts } : null);
+    };
+
+    void fetchFrontend(true).catch(() => {
+      // ignore transient errors
+    });
     return () => {
       cancelled = true;
     };
@@ -1685,8 +1830,8 @@ export function AppView() {
     const task = presetWriteQueueRef.current.then(async () => {
       const serialized = JSON.stringify(preset);
       let args: Record<string, unknown>;
-      if (serialized.length >= 384 * 1024) {
-        const staged = await stageUploadText(serialized, `预设 ${name}`);
+      if (utf8ByteLength(serialized) >= 384 * 1024) {
+        const staged = await stageUploadText(serialized, `预设 ${name}`, { silent: true });
         if (!staged) return { ok: false, preset: null };
         args = staged.uploadId
           ? { name, uploadId: staged.uploadId, createIfMissing: Boolean(createIfMissing), receiptOnly: true }
@@ -1701,19 +1846,26 @@ export function AppView() {
         changed?: boolean;
         name?: string;
         preset?: Record<string, unknown> | null;
+        presetNames?: string[];
       } | undefined;
       const canonical = sc?.preset ?? null;
+      const authoritativeNames = Array.isArray(sc?.presetNames) ? sc.presetNames : undefined;
       if (sc?.name && canonical) {
         presetCacheRef.current.set(sc.name, canonical);
         const isActive = name === 'in_use' || sc.name === activePreset?.name;
         if (isActive) {
           const ext = canonical.extensions as Record<string, unknown> | undefined;
           broadcastPresetSync({
+            ...(authoritativeNames ? { presetNames: authoritativeNames } : {}),
             activePresetName: sc.name,
             activePresetData: canonical,
             ...(Array.isArray(ext?.regex_scripts) ? { presetRegexes: ext.regex_scripts as Record<string, unknown>[] } : {}),
           });
+        } else if (authoritativeNames) {
+          broadcastPresetSync({ presetNames: authoritativeNames });
         }
+      } else if (authoritativeNames) {
+        broadcastPresetSync({ presetNames: authoritativeNames });
       }
       if (sc?.changed) schedulePresetBootstrapRefresh();
       return { ok: Boolean(sc?.ok), preset: canonical };
@@ -1728,7 +1880,7 @@ export function AppView() {
     const task = presetWriteQueueRef.current.then(async () => {
       const res = await callAppTool(app, 'story_app_load_preset_by_name', { name });
       if (res?.isError) return false;
-      const sc = res?.structuredContent as BootstrapData | { ok?: boolean } | undefined;
+      const sc = res?.structuredContent as (BootstrapData & { presetNames?: string[] }) | { ok?: boolean; presetNames?: string[] } | undefined;
       if (sc && 'config' in sc && sc.config) {
         setData(sc);
         const fullRes = await callAppTool(app, 'story_app_get_preset_full', { name: 'in_use' });
@@ -1737,7 +1889,7 @@ export function AppView() {
           if (fullSc.name) presetCacheRef.current.set(fullSc.name, fullSc.preset);
           const ext = fullSc.preset.extensions as Record<string, unknown> | undefined;
           broadcastPresetSync({
-            presetNames: sc.presets.map((p) => p.name),
+            presetNames: Array.isArray(sc.presetNames) ? sc.presetNames : sc.presets.map((p) => p.name),
             activePresetName: fullSc.name ?? name,
             activePresetData: fullSc.preset,
             ...(Array.isArray(ext?.regex_scripts) ? { presetRegexes: ext.regex_scripts as Record<string, unknown>[] } : {}),
@@ -1757,11 +1909,13 @@ export function AppView() {
     const task = presetWriteQueueRef.current.then(async () => {
       const res = await callAppTool(app, 'story_app_delete_preset_by_name', { name });
       if (res?.isError) return false;
-      const sc = res?.structuredContent as { ok?: boolean; deleted?: boolean } | undefined;
+      const sc = res?.structuredContent as { ok?: boolean; deleted?: boolean; presetNames?: string[] } | undefined;
       if (sc?.deleted) {
         presetCacheRef.current.delete(name);
         broadcastPresetSync({
-          presetNames: (data?.presets ?? []).map((p) => p.name).filter((n) => n !== name),
+          presetNames: Array.isArray(sc.presetNames)
+            ? sc.presetNames
+            : (data?.presets ?? []).map((p) => p.name).filter((n) => n !== name),
         });
         schedulePresetBootstrapRefresh();
       }
@@ -1777,7 +1931,7 @@ export function AppView() {
     const task = presetWriteQueueRef.current.then(async () => {
       const res = await callAppTool(app, 'story_app_rename_preset', { name, newName });
       if (res?.isError) return false;
-      const sc = res?.structuredContent as { ok?: boolean } | undefined;
+      const sc = res?.structuredContent as { ok?: boolean; presetNames?: string[] } | undefined;
       if (sc?.ok) {
         const cached = presetCacheRef.current.get(name);
         if (cached) {
@@ -1785,7 +1939,9 @@ export function AppView() {
           presetCacheRef.current.set(newName, cached);
         }
         broadcastPresetSync({
-          presetNames: (data?.presets ?? []).map((p) => (p.name === name ? newName : p.name)),
+          presetNames: Array.isArray(sc.presetNames)
+            ? sc.presetNames
+            : (data?.presets ?? []).map((p) => (p.name === name ? newName : p.name)),
           ...(activePreset?.name === name ? { activePresetName: newName } : {}),
         });
         schedulePresetBootstrapRefresh();
@@ -1815,12 +1971,18 @@ export function AppView() {
       const app = appRef.current;
       if (!app || readOnly) return Promise.resolve({ ok: false, regexes: undefined as Record<string, unknown>[] | undefined });
       const task = presetWriteQueueRef.current.then(async () => {
-        const res = await callAppTool(app, 'story_app_replace_regexes', {
-          scope,
-          targetName,
-          regexes,
-          receiptOnly: true,
-        });
+        const serialized = JSON.stringify(regexes);
+        let args: Record<string, unknown>;
+        if (utf8ByteLength(serialized) >= 384 * 1024) {
+          const staged = await stageUploadText(serialized, `正则 ${scope}`, { silent: true });
+          if (!staged) return { ok: false, regexes: undefined };
+          args = staged.uploadId
+            ? { scope, targetName, uploadId: staged.uploadId, receiptOnly: true }
+            : { scope, targetName, regexes, receiptOnly: true };
+        } else {
+          args = { scope, targetName, regexes, receiptOnly: true };
+        }
+        const res = await callAppTool(app, 'story_app_replace_regexes', args);
         if (res?.isError) return { ok: false, regexes: undefined };
         const sc = res?.structuredContent as { ok?: boolean; changed?: boolean; regexes?: Record<string, unknown>[] } | undefined;
         const normalized = Array.isArray(sc?.regexes) ? sc.regexes : regexes;
@@ -1898,11 +2060,12 @@ export function AppView() {
 
   // broadcastScopedVars and emitHostEvent are declared near top of App to avoid TDZ before preset sync hooks.
 
-  // Global cross-iframe event relay: forward eventEmit() from one sandbox iframe to all peer iframes & host eventSource
+  // Global cross-iframe event relay: forward eventEmit() from trusted managed sandbox iframes only
   useEffect(() => {
     const onBroadcast = (evt: MessageEvent) => {
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.type !== 'tavern:eventBroadcast') return;
+      if (!isManagedIframeSource(evt.source, { allowOpaqueProse: false })) return;
       if (typeof msg.event !== 'string' || !msg.event) return;
       const originWidgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
       const args = Array.isArray(msg.args) ? msg.args : [];
@@ -2023,6 +2186,8 @@ export function AppView() {
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.type !== 'tavern:updateScopedVars') return;
       if (typeof msg.scope !== 'string' || !validScopes.has(msg.scope)) return;
+      const isPrivilegedScope = msg.scope === 'global' || msg.scope === 'preset' || msg.scope === 'character';
+      if (!isManagedIframeSource(evt.source, { allowOpaqueProse: !isPrivilegedScope })) return;
       if (!msg.data || typeof msg.data !== 'object' || Array.isArray(msg.data)) return;
 
       const scope = msg.scope as 'chat' | 'character' | 'preset' | 'global' | 'script';
@@ -2445,6 +2610,50 @@ export function AppView() {
     '--reading-max-width': maxReadingWidth > 0 ? `${maxReadingWidth}px` : '100%',
   } as React.CSSProperties;
 
+  useEffect(() => {
+    if (!allowHostDomHelperMount) {
+      setShowExtMenu(false);
+      setExtMenuHasChildren(false);
+      return;
+    }
+    const el = extMenuRef.current;
+    if (!el) return;
+    const syncChildren = () => setExtMenuHasChildren(el.childElementCount > 0);
+    syncChildren();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(syncChildren);
+    observer.observe(el, { childList: true });
+    return () => observer.disconnect();
+  }, [allowHostDomHelperMount]);
+
+  useEffect(() => {
+    if (!showExtMenu || !allowHostDomHelperMount) return;
+    const onPointerDown = (e: Event) => {
+      const target = e.target as Node | null;
+      if (extMenuWrapRef.current && target && extMenuWrapRef.current.contains(target)) return;
+      if (extMenuRef.current) extMenuRef.current.style.display = 'none';
+      setShowExtMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (extMenuRef.current) extMenuRef.current.style.display = 'none';
+        setShowExtMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [showExtMenu, allowHostDomHelperMount]);
+
+  const hasEnabledHelperScripts = Boolean(
+    globalFrontend?.helperScripts?.some((s) => s.enabled) ||
+      scopedFrontend?.helperScripts?.some((s) => s.enabled),
+  );
+  const showExtMenuButton = allowHostDomHelperMount && (extMenuHasChildren || hasEnabledHelperScripts);
+
   const activeScopedVars: SandboxScopedVariables =
     scopedContextKeyRef.current === activeScopedContextKey
       ? scopedVarsRef.current
@@ -2458,11 +2667,12 @@ export function AppView() {
           <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
         </dialog>
       )}
-      <div id="extensions_settings" style={{ display: 'none' }} />
-      <div id="extensions_settings2" style={{ display: 'none' }} />
+      {allowHostDomHelperMount && <div id="extensions_settings" style={{ display: 'none' }} />}
+      {allowHostDomHelperMount && <div id="extensions_settings2" style={{ display: 'none' }} />}
       <MvuZodRuntimeHost
         ref={globalRuntimeRef}
         scopeMode="global"
+        allowHostDomMount={allowHostDomHelperMount}
         onNotice={setHelperNotice}
         onToast={handleHostToast}
         onToastClear={handleHostToastClear}
@@ -2497,6 +2707,7 @@ export function AppView() {
       <MvuZodRuntimeHost
         ref={runtimeRef}
         scopeMode="scoped"
+        allowHostDomMount={allowHostDomHelperMount}
         onNotice={setHelperNotice}
         onToast={handleHostToast}
         onToastClear={handleHostToastClear}
@@ -2545,38 +2756,49 @@ export function AppView() {
           <span className="badge">{data.config.enabled ? 'RP 运行中' : '已暂停'}</span>
         </div>
         <div className="row" style={{ gap: 4 }}>
-          <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
-            <button
-              id="extensionsMenuButton"
-              type="button"
-              className="btn btn-xs"
-              title="扩展菜单（SillyTavern #extensionsMenu 常驻挂载点）"
-              onClick={() => setShowExtMenu((v) => !v)}
-            >
-              🪄 扩展
-            </button>
-            <div
-              id="extensionsMenu"
-              style={{
-                display: showExtMenu ? 'flex' : 'none',
-                flexDirection: 'column',
-                gap: 4,
-                position: 'absolute',
-                top: '100%',
-                right: 0,
-                marginTop: 6,
-                minWidth: 200,
-                maxHeight: 320,
-                overflowY: 'auto',
-                padding: 6,
-                zIndex: 9500,
-                background: 'var(--bg-card, #1b1b22)',
-                border: '1px solid var(--border, #343444)',
-                borderRadius: 6,
-                boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
-              }}
-            />
-          </div>
+          {allowHostDomHelperMount && (
+            <div ref={extMenuWrapRef} style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+              <button
+                id="extensionsMenuButton"
+                type="button"
+                className="btn btn-xs"
+                title="扩展菜单（SillyTavern #extensionsMenu 常驻挂载点）"
+                style={{ display: showExtMenuButton ? undefined : 'none' }}
+                onClick={() => {
+                  const el = extMenuRef.current;
+                  const currentlyVisible = el ? window.getComputedStyle(el).display !== 'none' : showExtMenu;
+                  const next = !currentlyVisible;
+                  if (el) el.style.display = next ? 'flex' : 'none';
+                  setShowExtMenu(next);
+                }}
+              >
+                🪄 扩展
+              </button>
+              <div
+                id="extensionsMenu"
+                ref={extMenuRef}
+                style={{
+                  display: showExtMenu ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  gap: 4,
+                  position: 'absolute',
+                  top: '100%',
+                  right: 0,
+                  marginTop: 6,
+                  minWidth: 200,
+                  maxHeight: 320,
+                  overflowY: 'auto',
+                  padding: 6,
+                  zIndex: 9500,
+                  background: 'var(--ink-surface, #211e1a)',
+                  color: 'var(--ink-text, #ccc3b4)',
+                  border: '1px solid var(--ink-border, #332f28)',
+                  borderRadius: 6,
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+                }}
+              />
+            </div>
+          )}
           {readOnly && newestTurnId && frontend?.helperScripts.some(script => script.enabled) && (
             <button className="btn btn-xs" disabled={!runtimeReady || Boolean(data.statBeforePreview)}
               title="让当前助手用本楼数据结算一次，仅在此阅读器预览"
@@ -3018,12 +3240,12 @@ export function AppView() {
               {[...(globalFrontend?.helperScripts ?? []), ...(scopedFrontend?.helperScripts ?? [])].flatMap(script => {
                 if (!script.enabled || !script.id) return [];
                 const id = script.id;
-                const overridden = buttonOverrides.get(id);
-                if (!overridden && script.button?.enabled === false) return [];
                 const isGlobal = script.source === 'global';
+                const overridden = buttonOverrides.get(`${isGlobal ? 'global' : 'scoped'}:${id}`);
+                if (!overridden && script.button?.enabled === false) return [];
                 const ready = isGlobal ? globalRuntimeReady : runtimeReady;
                 return (overridden ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
-                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!ready}
+                  <button key={JSON.stringify([isGlobal ? 'global' : 'scoped', id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!ready}
                     onClick={() => (isGlobal ? globalRuntimeRef : runtimeRef).current?.clickButton(id, button.name)}>
                     {button.name}
                   </button>
@@ -3349,43 +3571,73 @@ export function AppView() {
                 </div>
                 {showGlobalHelperList && (data.globalHelperScripts ?? []).length > 0 && (
                   <div className="st-prompt-list">
-                    {(data.globalHelperScripts ?? []).map((s) => (
-                      <div
-                        key={s.index}
-                        className={`st-prompt-row ${s.enabled ? '' : 'disabled'}`}
-                      >
-                        <div className="st-prompt-left">
-                          <span className="st-star">⚙</span>
-                          <span className="st-prompt-name" title={s.name}>
-                            {s.name}
-                          </span>
-                          <span className="badge">{Math.max(1, Math.round(s.charLength / 1024))} KB</span>
+                    {(data.globalHelperScripts ?? []).map((s) => {
+                      const rowKey = s.id || String(s.index);
+                      const isConfirmingDelete = confirmDeleteGlobalKey === rowKey;
+                      return (
+                        <div
+                          key={rowKey}
+                          className={`st-prompt-row ${s.enabled ? '' : 'disabled'}`}
+                        >
+                          <div className="st-prompt-left">
+                            <span className="st-star">⚙</span>
+                            <span className="st-prompt-name" title={s.name}>
+                              {s.name}
+                            </span>
+                            <span className="badge">{Math.max(1, Math.round(s.charLength / 1024))} KB</span>
+                          </div>
+                          <div className="st-prompt-right" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <label className="st-switch">
+                              <input
+                                type="checkbox"
+                                checked={s.enabled}
+                                onChange={(e) =>
+                                  callTool('story_app_toggle_global_helper', {
+                                    index: s.index,
+                                    ...(s.id ? { id: s.id } : {}),
+                                    enabled: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span className="st-slider" />
+                            </label>
+                            {isConfirmingDelete ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-xs btn-danger"
+                                  onClick={() => {
+                                    setConfirmDeleteGlobalKey(null);
+                                    void callTool('story_app_delete_global_helper', {
+                                      index: s.index,
+                                      ...(s.id ? { id: s.id } : {}),
+                                    });
+                                  }}
+                                >
+                                  确认删除
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  onClick={() => setConfirmDeleteGlobalKey(null)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                title="删除该全局脚本"
+                                onClick={() => setConfirmDeleteGlobalKey(rowKey)}
+                              >
+                                删
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="st-prompt-right" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <label className="st-switch">
-                            <input
-                              type="checkbox"
-                              checked={s.enabled}
-                              onChange={(e) =>
-                                callTool('story_app_toggle_global_helper', {
-                                  index: s.index,
-                                  enabled: e.target.checked,
-                                })
-                              }
-                            />
-                            <span className="st-slider" />
-                          </label>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            title="删除该全局脚本"
-                            onClick={() => callTool('story_app_delete_global_helper', { index: s.index })}
-                          >
-                            删
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -4059,6 +4311,15 @@ export function AppView() {
                     onUpdateStatData={handleSilentStatUpdate}
                     onGetWorldbook={handleGetWorldbook}
                     onReplaceWorldbook={handleReplaceWorldbook}
+                    onGetPreset={handleGetPreset}
+                    onReplacePreset={handleReplacePreset}
+                    onLoadPreset={handleLoadPreset}
+                    onDeletePreset={handleDeletePreset}
+                    onRenamePreset={handleRenamePreset}
+                    onGetRegexes={handleGetRegexes}
+                    onReplaceRegexes={handleReplaceRegexes}
+                    onToast={handleHostToast}
+                    onToastClear={handleHostToastClear}
                     onMutateMessages={handleMutateMessages}
                     onScriptError={handleScriptError}
                   />
@@ -4180,6 +4441,29 @@ export function AppView() {
                     finally { setPendingProxySetting(null); }
                   }} />
                 允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
+              </label>
+
+              <label className="card-box proxy-setting">
+                <input
+                  type="checkbox"
+                  checked={pendingHostDomSetting ?? Boolean(data.config.allowHostDomHelperMount)}
+                  disabled={pendingHostDomSetting !== null}
+                  onChange={async (e) => {
+                    const enabled = e.currentTarget.checked;
+                    setPendingHostDomSetting(enabled);
+                    try {
+                      await callTool('story_app_update_config', { allowHostDomHelperMount: enabled });
+                    } finally {
+                      setPendingHostDomSetting(null);
+                    }
+                  }}
+                />
+                <span>
+                  允许助手脚本挂载宿主界面（弹窗 / 悬浮窗 / 扩展菜单）
+                  <span className="muted" style={{ display: 'block', marginTop: 2 }}>
+                    安全边界：仅在信任当前角色卡/预设/全局脚本时开启。关闭时仍完整保留预设、正则、世界书与变量等沙箱能力，但不向宿主窗口注入全局 jQuery/弹窗/扩展菜单。
+                  </span>
+                </span>
               </label>
 
               <div className="card-box">

@@ -29,6 +29,46 @@ function sandboxJQueryScript(opaque: boolean): string {
   })();</script>`;
 }
 
+/**
+ * Lazily evaluates the single bundled `jquery/dist/jquery.min.js?raw` source on the host window
+ * when the user explicitly enables `allowHostDomHelperMount`, avoiding bundling a second copy of jQuery.
+ */
+export function ensureHostJQuery(): unknown {
+  if (typeof window === 'undefined') return null;
+  const host = window as Window & {
+    jQuery?: unknown;
+    $?: unknown;
+    __TAVERN_JQUERY_SOURCE__?: string;
+    __TAVERN_HOST_JQUERY_INSTANCE__?: unknown;
+  };
+  if (typeof host.jQuery === 'function') {
+    if (typeof host.$ !== 'function') host.$ = host.jQuery;
+    return host.jQuery;
+  }
+  if (typeof host.__TAVERN_HOST_JQUERY_INSTANCE__ === 'function') {
+    host.jQuery = host.__TAVERN_HOST_JQUERY_INSTANCE__;
+    host.$ = host.__TAVERN_HOST_JQUERY_INSTANCE__;
+    return host.__TAVERN_HOST_JQUERY_INSTANCE__;
+  }
+  host.__TAVERN_JQUERY_SOURCE__ = licensedJQuery;
+  if (typeof document !== 'undefined' && document.head) {
+    try {
+      const library = document.createElement('script');
+      library.textContent = licensedJQuery;
+      document.head.appendChild(library);
+      library.remove();
+    } catch {
+      // ignore if host CSP blocks inline script evaluation
+    }
+  }
+  if (typeof host.jQuery === 'function') {
+    host.__TAVERN_HOST_JQUERY_INSTANCE__ = host.jQuery;
+    if (typeof host.$ !== 'function') host.$ = host.jQuery;
+    return host.jQuery;
+  }
+  return null;
+}
+
 export interface SandboxWorldbookEntry {
   uid: string | number;
   entryKey?: string;
@@ -181,6 +221,10 @@ export interface SandboxShimOptions {
   /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
   liteProseMode?: boolean;
   helperRuntime?: boolean;
+  /** Explicit opt-in for bridging helperRuntime DOM/jQuery/Popup onto the host document (default true when omitted for direct tests; App passes config.allowHostDomHelperMount which defaults to false) */
+  allowHostDomMount?: boolean;
+  /** Runtime partition ('global' | 'scoped') used for host ToolManager & TavernHelper facade coordination */
+  scopeMode?: 'scoped' | 'global';
   previewSettlement?: boolean;
 }
 
@@ -575,6 +619,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const bridgeScript = sandboxJQueryScript(Boolean(opts.liteProseMode)) + `<script>
 (function(){
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
+  const RUNTIME_SCOPE = ${safeJsonForInlineScript(opts.scopeMode ?? 'scoped')};
   const HOST_PARENT = window.parent;
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
   const INITIAL_SCOPED_VARS = ${safeJsonForInlineScript(opts.scopedVariables ?? {})};
@@ -1396,7 +1441,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return chat ? chat.length - 1 : LAST_MESSAGE_ID;
   }
   function parentContext(){
-    try { return HOST_PARENT !== window ? HOST_PARENT.SillyTavern?.getContext?.() : null; } catch { return null; }
+    try { return HOST_PARENT !== window ? HOST_PARENT.SillyTavern?.getContext?.(RUNTIME_SCOPE) : null; } catch { return null; }
   }
   // The host chat includes the greeting and both sides of each story turn.
   // Share the same 0-based sequence across both helper and floor same-origin iframes.
@@ -2315,7 +2360,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const next = typeof updater === 'function' ? updater(current) : current;
     return setButtons(id, Array.isArray(next) ? next : current, false);
   }
-  function getAllEnabledScriptButtons(){
+  function getLocalEnabledScriptButtons(){
     const out = {};
     window.__TAVERN_SCRIPT_REGISTRY__.forEach((entry, id) => {
       if (entry && Array.isArray(entry.buttons)) {
@@ -2325,6 +2370,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     });
     return out;
+  }
+  function getAllEnabledScriptButtons(){
+    const merged = Object.assign({}, getLocalEnabledScriptButtons());
+    try {
+      const stack = HOST_PARENT && HOST_PARENT !== window && Array.isArray(HOST_PARENT.__tavernRuntimeStack)
+        ? HOST_PARENT.__tavernRuntimeStack
+        : null;
+      if (stack) {
+        for (let i = 0; i < stack.length; i++){
+          const item = stack[i];
+          if (!item || item.wid === WID || typeof item.getLocalButtons !== 'function') continue;
+          const peerBtns = item.getLocalButtons();
+          if (peerBtns && typeof peerBtns === 'object') {
+            const keys = Object.keys(peerBtns);
+            for (let k = 0; k < keys.length; k++){
+              if (!(keys[k] in merged)) merged[keys[k]] = peerBtns[keys[k]];
+            }
+          }
+        }
+      }
+    } catch {}
+    return merged;
   }
   function getScriptInfoById(id){
     return String(window.__TAVERN_SCRIPT_REGISTRY__.get(id)?.info ?? '');
@@ -2523,6 +2590,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const DEFAULT_PRESET = ${safeJsonForInlineScript(DEFAULT_TAVERN_PRESET)};
   let PRESET_NAMES = ${safeJsonForInlineScript(opts.presetNames ?? [])};
   let ACTIVE_PRESET_NAME = ${safeJsonForInlineScript(opts.activePresetName ?? '')};
+  let LAST_CONFIRMED_PRESET_NAME = ACTIVE_PRESET_NAME;
   const PRESET_CACHE = new Map();
   const INITIAL_ACTIVE_PRESET = ${safeJsonForInlineScript(opts.activePresetData ?? null)};
   if (INITIAL_ACTIVE_PRESET && typeof INITIAL_ACTIVE_PRESET === 'object') {
@@ -2854,6 +2922,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const key = String(preset_name || '').trim();
     if (!key || key === 'in_use' || !PRESET_NAMES.includes(key)) return false;
     const prevName = ACTIVE_PRESET_NAME;
+    const prevInUse = PRESET_CACHE.has('in_use') ? cloneDeep(PRESET_CACHE.get('in_use')) : null;
+    const prevPresetRegex = cloneDeep(REGEX_BUCKETS.preset);
     try { void eventEmit(eventTypes.OAI_PRESET_CHANGED_BEFORE, { name: prevName, nextName: key }); } catch {}
     ACTIVE_PRESET_NAME = key;
     if (PRESET_CACHE.has(key)) {
@@ -2877,10 +2947,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       });
     }
     void postPresetMutation({ type: 'tavern:presetLoad', name: key }).then((res) => {
-      if (res.ok) {
-        try { void eventEmit(eventTypes.PRESET_CHANGED, { apiId: 'openai', name: key }); } catch {}
-        try { void eventEmit(eventTypes.OAI_PRESET_CHANGED_AFTER, { name: key }); } catch {}
+      if (!res.ok && ACTIVE_PRESET_NAME === key) {
+        // Roll back optimistic state on host failure
+        ACTIVE_PRESET_NAME = prevName;
+        if (prevInUse) PRESET_CACHE.set('in_use', prevInUse);
+        else PRESET_CACHE.delete('in_use');
+        REGEX_BUCKETS.preset = prevPresetRegex;
+        syncLiveRegexScriptsFromBuckets();
       }
+      // PRESET_CHANGED & OAI_PRESET_CHANGED_AFTER are emitted uniformly via host tavern:presetSync
+      // to avoid double broadcasts across peer iframes.
     });
     return true;
   }
@@ -3059,7 +3135,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       runOnEdit: Boolean(r.run_on_edit),
       minDepth: r.min_depth ?? null,
       maxDepth: r.max_depth ?? null,
+      substituteRegex: typeof r.substitute_regex === 'number' ? r.substitute_regex : (typeof r.substituteRegex === 'number' ? r.substituteRegex : 0),
     }));
+    const prefixToNamesBehavior = (v) => {
+      if (v === 'completion' || v === 1) return 1;
+      if (v === 'content' || v === 2) return 2;
+      if (v === 'none' || v === -1) return -1;
+      return 0;
+    };
     return {
       openai_max_context: s.max_context ?? 200000,
       openai_max_tokens: s.max_completion_tokens ?? 4096,
@@ -3083,6 +3166,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       image_inlining: s.allow_sending_images && s.allow_sending_images !== 'disabled',
       inline_image_quality: s.allow_sending_images && s.allow_sending_images !== 'disabled' ? s.allow_sending_images : 'auto',
       video_inlining: Boolean(s.allow_sending_videos ?? false),
+      names_behavior: prefixToNamesBehavior(s.character_name_prefix ?? s.names_behavior),
       wrap_in_quotes: Boolean(s.wrap_user_messages_in_quotes ?? false),
       prompts,
       prompt_order: [{ character_id: 100001, order }],
@@ -3092,6 +3176,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function createPresetManagerShim(){
     let workingOai = null;
     let workingPresetKey = '';
+    const listRealPresets = () => PRESET_NAMES.filter((n) => n !== 'in_use');
     const ensureWorking = (forceRefresh) => {
       const curKey = ACTIVE_PRESET_NAME || 'in_use';
       if (!forceRefresh && workingOai && workingPresetKey === curKey) return workingOai;
@@ -3131,18 +3216,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     };
     return {
       apiId: 'openai',
-      getAllPresets: () => PRESET_NAMES.filter((n) => n !== 'in_use'),
+      getAllPresets: () => listRealPresets(),
       getSelectedPresetName: () => getLoadedPresetName(),
       getSelectedPreset: () => {
-        const idx = PRESET_NAMES.indexOf(getLoadedPresetName());
+        const idx = listRealPresets().indexOf(getLoadedPresetName());
         return idx >= 0 ? idx : undefined;
       },
       findPreset: (name) => {
-        const idx = PRESET_NAMES.indexOf(String(name ?? ''));
+        const idx = listRealPresets().indexOf(String(name ?? ''));
         return idx >= 0 ? idx : undefined;
       },
       getPresetList: () => {
-        const names = PRESET_NAMES.filter((n) => n !== 'in_use');
+        const names = listRealPresets();
         const preset_names = {};
         const presets = names.map((n, idx) => {
           preset_names[n] = idx;
@@ -3164,7 +3249,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       renamePreset: async (oldName, newName) => renamePreset(oldName, newName),
       selectPreset: (nameOrIdx) => {
         if (typeof nameOrIdx === 'number') {
-          const resolved = PRESET_NAMES[nameOrIdx];
+          const resolved = listRealPresets()[nameOrIdx];
           return resolved ? loadPreset(resolved) : false;
         }
         return loadPreset(nameOrIdx);
@@ -3977,15 +4062,44 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   // Helper-runtime parent jQuery + cleanup_protector (matches JS-Slash-Runner parent_jquery.js & cleanup_protector.js)
   let jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
   const IS_HELPER_RUNTIME = ${opts.helperRuntime ? 'true' : 'false'};
-  if (IS_HELPER_RUNTIME && HOST_PARENT && HOST_PARENT !== window) {
+  const ALLOW_HOST_DOM_MOUNT = ${opts.helperRuntime && opts.allowHostDomMount !== false ? 'true' : 'false'};
+  if (ALLOW_HOST_DOM_MOUNT && HOST_PARENT && HOST_PARENT !== window) {
     try {
       const parentJQuery = typeof HOST_PARENT.$ === 'function' ? HOST_PARENT.$ : (typeof HOST_PARENT.jQuery === 'function' ? HOST_PARENT.jQuery : null);
       const parentDoc = HOST_PARENT.document;
       if (parentJQuery && parentDoc) {
         const recordedParentWrites = new Map();
+        const writeOwners = (HOST_PARENT.__tavernParentWriteOwners instanceof Map)
+          ? HOST_PARENT.__tavernParentWriteOwners
+          : (HOST_PARENT.__tavernParentWriteOwners = new Map());
+        const trackedHostListeners = [];
+        const trackedJqEventTargets = new Set();
+        const jqNs = '.th_' + String(WID).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const addJqNamespace = (events) => {
+          if (typeof events === 'string') {
+            return events
+              .split(/\\s+/)
+              .filter(Boolean)
+              .map((tok) => (tok.endsWith(jqNs) ? tok : tok + jqNs))
+              .join(' ');
+          }
+          if (events && typeof events === 'object') {
+            const mapped = {};
+            const keys = Object.keys(events);
+            for (let i = 0; i < keys.length; i++){
+              mapped[addJqNamespace(keys[i])] = events[keys[i]];
+            }
+            return mapped;
+          }
+          return events;
+        };
         const markElementTree = (el) => {
-          if (!el || el.nodeType !== 1) return;
-          try { el.setAttribute('data-th-iframe-id', WID); } catch {}
+          if (!el || typeof el !== 'object') return;
+          if (el.nodeType === 1) {
+            try { el.setAttribute('data-th-iframe-id', WID); } catch {}
+          } else if (el.nodeType !== 11) {
+            return;
+          }
           let child = el.firstElementChild;
           while (child) {
             markElementTree(child);
@@ -3995,19 +4109,45 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         const isHtmlString = (str) => {
           if (typeof str !== 'string') return false;
           const trimmed = str.trim();
-          return trimmed.length >= 3 && trimmed.includes('<') && /<[a-zA-Z!/]/.test(trimmed);
+          return trimmed.length >= 3 && trimmed.startsWith('<') && trimmed.endsWith('>');
         };
+        const stripInlineScripts = (html) =>
+          String(html).replace(new RegExp('<script\\\\b[^>]*>[\\\\s\\\\S]*?</' + 'script\\\\s*>', 'gi'), '');
         const convertHtmlArgs = (args) => {
           const out = [];
           for (let i = 0; i < args.length; i++) {
             const arg = args[i];
-            if (isHtmlString(arg)) {
-              try {
-                const jq = parentJQuery(arg);
-                jq.each(function(){ markElementTree(this); });
-                out.push(jq);
-                continue;
-              } catch {}
+            if (typeof arg === 'string' && /<[a-zA-Z!/]/.test(arg)) {
+              if (typeof parentJQuery.parseHTML === 'function') {
+                try {
+                  const parsed = parentJQuery.parseHTML(arg, parentDoc, false) || [];
+                  for (let j = 0; j < parsed.length; j++) markElementTree(parsed[j]);
+                  out.push(parsed);
+                  continue;
+                } catch {}
+              } else if (isHtmlString(arg)) {
+                try {
+                  const safeArg = stripInlineScripts(arg);
+                  if (!safeArg.trim()) {
+                    out.push([]);
+                    continue;
+                  }
+                  const jq = parentJQuery(safeArg);
+                  jq.each(function(){ markElementTree(this); });
+                  out.push(jq);
+                  continue;
+                } catch {}
+              }
+            } else if (arg && typeof arg === 'object') {
+              if (typeof arg.nodeType === 'number') {
+                markElementTree(arg);
+              } else if (Array.isArray(arg) || arg.jquery || typeof arg.length === 'number') {
+                for (let j = 0; j < arg.length; j++) {
+                  if (arg[j] && typeof arg[j] === 'object' && typeof arg[j].nodeType === 'number') {
+                    markElementTree(arg[j]);
+                  }
+                }
+              }
             }
             out.push(arg);
           }
@@ -4018,11 +4158,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (typeof selector === 'function') {
             return parentJQuery(selector);
           }
+          if (isHtmlString(selector)) {
+            if (typeof parentJQuery.parseHTML === 'function' && (context === undefined || context === parentDoc || context === document)) {
+              const parsed = parentJQuery.parseHTML(selector, parentDoc, false) || [];
+              for (let j = 0; j < parsed.length; j++) markElementTree(parsed[j]);
+              const res = parentJQuery(parsed);
+              if (res && typeof res === 'object') Object.setPrototypeOf(res, customJQuery.fn);
+              return res;
+            }
+            const safeSelector = stripInlineScripts(selector);
+            const res = parentJQuery(safeSelector, context);
+            if (res && typeof res === 'object') Object.setPrototypeOf(res, customJQuery.fn);
+            if (res && typeof res.each === 'function') res.each(function(){ markElementTree(this); });
+            return res;
+          }
           const res = parentJQuery(selector, context);
           if (res && typeof res === 'object') Object.setPrototypeOf(res, customJQuery.fn);
-          if (isHtmlString(selector)) {
-            res.each(function(){ markElementTree(this); });
-          }
           return res;
         };
         Object.setPrototypeOf(customJQuery, parentJQuery);
@@ -4037,9 +4188,42 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             return res;
           };
         });
-        const fnProxyCache = new WeakMap();
-        const wrapTargetFunction = (fn, targetObj, proxyObj) => {
-          let cached = fnProxyCache.get(fn);
+        if (typeof parentJQuery.fn.on === 'function') {
+          customJQuery.fn.on = function(events, ...rest){
+            for (let i = 0; i < this.length; i++) {
+              if (this[i]) trackedJqEventTargets.add(this[i]);
+            }
+            const nsEvents = addJqNamespace(events);
+            const res = parentJQuery.fn.on.apply(this, [nsEvents, ...rest]);
+            if (res && res.jquery) Object.setPrototypeOf(res, customJQuery.fn);
+            return res;
+          };
+        }
+        if (typeof parentJQuery.fn.one === 'function') {
+          customJQuery.fn.one = function(events, ...rest){
+            for (let i = 0; i < this.length; i++) {
+              if (this[i]) trackedJqEventTargets.add(this[i]);
+            }
+            const nsEvents = addJqNamespace(events);
+            const res = parentJQuery.fn.one.apply(this, [nsEvents, ...rest]);
+            if (res && res.jquery) Object.setPrototypeOf(res, customJQuery.fn);
+            return res;
+          };
+        }
+        if (typeof parentJQuery.fn.off === 'function') {
+          customJQuery.fn.off = function(events, ...rest){
+            const nsEvents = events === undefined ? jqNs : addJqNamespace(events);
+            const res = parentJQuery.fn.off.apply(this, [nsEvents, ...rest]);
+            if (res && res.jquery) Object.setPrototypeOf(res, customJQuery.fn);
+            return res;
+          };
+        }
+        // Dedicated per-target WeakMaps avoid colliding shared EventTarget.prototype methods
+        // (e.g. window.addEventListener === document.addEventListener).
+        const parentWinFnCache = new WeakMap();
+        const parentDocFnCache = new WeakMap();
+        const wrapTargetFunction = (fn, targetObj, proxyObj, cache) => {
+          let cached = cache.get(fn);
           if (cached) return cached;
           // Transparent function Proxy preserves constructors (new Popup(...)) and static properties (Popup.show, URL.createObjectURL)
           // while binding this to the real target for ordinary method calls invoked via the proxy.
@@ -4049,11 +4233,49 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               return Reflect.apply(f, receiver, argArray);
             },
           });
-          fnProxyCache.set(fn, cached);
+          cache.set(fn, cached);
           return cached;
+        };
+        const makeTrackedAddEventListener = (targetObj) => function(type, listener, options){
+          if (typeof targetObj.addEventListener === 'function') {
+            targetObj.addEventListener(type, listener, options);
+            trackedHostListeners.push({ target: targetObj, type, listener, options });
+          }
+        };
+        const makeTrackedRemoveEventListener = (targetObj) => function(type, listener, options){
+          if (typeof targetObj.removeEventListener === 'function') {
+            targetObj.removeEventListener(type, listener, options);
+            const capture = typeof options === 'boolean' ? options : Boolean(options && options.capture);
+            for (let i = trackedHostListeners.length - 1; i >= 0; i--){
+              const item = trackedHostListeners[i];
+              const itemCapture = typeof item.options === 'boolean' ? item.options : Boolean(item.options && item.options.capture);
+              if (item.target === targetObj && item.type === type && item.listener === listener && itemCapture === capture) {
+                trackedHostListeners.splice(i, 1);
+              }
+            }
+          }
+        };
+        const parentDocAddEL = makeTrackedAddEventListener(parentDoc);
+        const parentDocRemoveEL = makeTrackedRemoveEventListener(parentDoc);
+        const parentWinAddEL = makeTrackedAddEventListener(HOST_PARENT);
+        const parentWinRemoveEL = makeTrackedRemoveEventListener(HOST_PARENT);
+        const recordParentWrite = (target, prop) => {
+          if (!recordedParentWrites.has(prop)) {
+            const exists = prop in target;
+            let originalDesc;
+            try { originalDesc = Object.getOwnPropertyDescriptor(target, prop); } catch {}
+            recordedParentWrites.set(prop, {
+              exists,
+              originalDesc,
+              originalValue: exists ? target[prop] : undefined,
+            });
+          }
+          writeOwners.set(prop, WID);
         };
         const parentDocumentProxy = new Proxy(parentDoc, {
           get(target, prop){
+            if (prop === 'addEventListener') return parentDocAddEL;
+            if (prop === 'removeEventListener') return parentDocRemoveEL;
             if (prop === 'createElement') {
               return function(tagName, options){
                 const el = target.createElement(tagName, options);
@@ -4072,7 +4294,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             if (typeof val === 'function') {
               const desc = Object.getOwnPropertyDescriptor(target, prop);
               if (desc && !desc.writable && !desc.configurable) return val;
-              return wrapTargetFunction(val, target, parentDocumentProxy);
+              return wrapTargetFunction(val, target, parentDocumentProxy, parentDocFnCache);
             }
             return val;
           },
@@ -4084,26 +4306,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             }
             if (prop === '$' || prop === 'jQuery') return customJQuery;
             if (prop === 'document') return parentDocumentProxy;
+            if (prop === 'addEventListener') return parentWinAddEL;
+            if (prop === 'removeEventListener') return parentWinRemoveEL;
             const val = Reflect.get(target, prop);
             if (typeof val === 'function') {
               const desc = Object.getOwnPropertyDescriptor(target, prop);
               if (desc && !desc.writable && !desc.configurable) return val;
-              return wrapTargetFunction(val, target, parentProxy);
+              return wrapTargetFunction(val, target, parentProxy, parentWinFnCache);
             }
             return val;
           },
           set(target, prop, value){
-            if (!recordedParentWrites.has(prop)) {
-              const exists = prop in target;
-              recordedParentWrites.set(prop, { exists, originalValue: exists ? target[prop] : undefined });
-            }
+            recordParentWrite(target, prop);
             return Reflect.set(target, prop, value);
           },
+          defineProperty(target, prop, descriptor){
+            recordParentWrite(target, prop);
+            return Reflect.defineProperty(target, prop, descriptor);
+          },
           deleteProperty(target, prop){
-            if (!recordedParentWrites.has(prop)) {
-              const exists = prop in target;
-              recordedParentWrites.set(prop, { exists, originalValue: exists ? target[prop] : undefined });
-            }
+            recordParentWrite(target, prop);
             return Reflect.deleteProperty(target, prop);
           },
           has(target, prop){ return Reflect.has(target, prop); },
@@ -4146,10 +4368,31 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           }
         } catch {}
         const cleanupParentDom = () => {
+          for (let i = 0; i < trackedHostListeners.length; i++){
+            const item = trackedHostListeners[i];
+            try { item.target.removeEventListener(item.type, item.listener, item.options); } catch {}
+          }
+          trackedHostListeners.length = 0;
+          if (typeof parentJQuery.fn.off === 'function') {
+            try { parentJQuery(parentDoc).off(jqNs); } catch {}
+            try { parentJQuery(HOST_PARENT).off(jqNs); } catch {}
+            trackedJqEventTargets.forEach((targetEl) => {
+              try { parentJQuery(targetEl).off(jqNs); } catch {}
+            });
+          }
+          trackedJqEventTargets.clear();
           recordedParentWrites.forEach((state, prop) => {
             try {
-              if (state.exists) HOST_PARENT[prop] = state.originalValue;
-              else delete HOST_PARENT[prop];
+              if (writeOwners.get(prop) !== WID) return;
+              writeOwners.delete(prop);
+              if (state.exists) {
+                if (state.originalDesc) {
+                  try { Object.defineProperty(HOST_PARENT, prop, state.originalDesc); return; } catch {}
+                }
+                HOST_PARENT[prop] = state.originalValue;
+              } else {
+                delete HOST_PARENT[prop];
+              }
             } catch {}
           });
           recordedParentWrites.clear();
@@ -4320,29 +4563,40 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.replaceScriptInfo = replaceScriptInfo;
   window.updateScriptButtonsWith = updateScriptButtonsWith;
   window.getAllEnabledScriptButtons = getAllEnabledScriptButtons;
-  if (${opts.helperRuntime ? 'true' : 'false'}) {
+  if (ALLOW_HOST_DOM_MOUNT) {
     try {
       if (HOST_PARENT && HOST_PARENT !== window) {
         const stack = Array.isArray(HOST_PARENT.__tavernRuntimeStack)
           ? HOST_PARENT.__tavernRuntimeStack
           : (HOST_PARENT.__tavernRuntimeStack = []);
-        const entry = { wid: WID, th: TavernHelper, pm: presetManagerShim };
+        const entry = {
+          wid: WID,
+          scope: RUNTIME_SCOPE,
+          th: TavernHelper,
+          pm: presetManagerShim,
+          getLocalButtons: getLocalEnabledScriptButtons,
+        };
         stack.push(entry);
-        HOST_PARENT.TavernHelper = TavernHelper;
-        HOST_PARENT.__tavernPresetManager = presetManagerShim;
+        const pickPrimary = () => {
+          const globalEntry = stack.find((item) => item && item.scope === 'global');
+          return globalEntry || (stack.length > 0 ? stack[stack.length - 1] : null);
+        };
+        const syncPrimary = () => {
+          const primary = pickPrimary();
+          if (primary) {
+            HOST_PARENT.TavernHelper = primary.th;
+            HOST_PARENT.__tavernPresetManager = primary.pm;
+          } else {
+            delete HOST_PARENT.TavernHelper;
+            delete HOST_PARENT.__tavernPresetManager;
+          }
+        };
+        syncPrimary();
         window.addEventListener('pagehide', () => {
           try {
             const idx = stack.indexOf(entry);
             if (idx >= 0) stack.splice(idx, 1);
-            const top = stack.length > 0 ? stack[stack.length - 1] : null;
-            if (HOST_PARENT.TavernHelper === TavernHelper) {
-              if (top) HOST_PARENT.TavernHelper = top.th;
-              else delete HOST_PARENT.TavernHelper;
-            }
-            if (HOST_PARENT.__tavernPresetManager === presetManagerShim) {
-              if (top) HOST_PARENT.__tavernPresetManager = top.pm;
-              else delete HOST_PARENT.__tavernPresetManager;
-            }
+            syncPrimary();
           } catch {}
         }, { once: true });
       }
@@ -4454,12 +4708,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               const source = parentContext()?.chat ?? CHAT;
               const chat = source.map(m => ({ role: m.is_user ? 'user' : m.is_system ? 'system' : 'assistant', content: m.mes ?? m.message ?? '' }));
               if (!chat.length || chat.at(-1).role !== 'user' || chat.at(-1).content !== userText) chat.push({ role: 'user', content: userText });
+              if (Array.isArray(msg.priorPrompts)) {
+                for (let pi = 0; pi < msg.priorPrompts.length; pi++){
+                  const pp = msg.priorPrompts[pi];
+                  if (pp && typeof pp.content === 'string' && pp.content.trim()) {
+                    chat.push({
+                      role: pp.role === 'user' || pp.role === 'assistant' ? pp.role : 'system',
+                      content: pp.content,
+                    });
+                  }
+                }
+              }
               const originals = new Map(chat.map(message => [message, { ...message }]));
               const priorMessages = Array.from(originals.values());
               const payload = { chat, dryRun: false };
               await emitPairAndWaitOpts(shouldEmitHost, tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
               const request = { type: genType, messages: payload.chat };
               await emitPairAndWaitOpts(shouldEmitHost, tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
+              const idPrefix = typeof msg.idPrefix === 'string' && msg.idPrefix ? msg.idPrefix : 'request-';
               if (!controller?.signal.aborted) {
                 for (const [index, message] of request.messages.entries()) {
                   const text = typeof message.content === 'string' ? message.content : (Array.isArray(message.content)
@@ -4469,7 +4735,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
                     .sort((a, b) => b.content.length - a.content.length)[0];
                   const addition = !original ? text : text.startsWith(original.content) ? text.slice(original.content.length) : '';
                   if (addition.trim()) {
-                    prompts.push({ id: 'request-' + index, content: addition.trim(), role: message.role, position: 'in_chat', depth: 0 });
+                    prompts.push({ id: idPrefix + index, content: addition.trim(), role: message.role, position: 'in_chat', depth: 0 });
                   }
                 }
               }
@@ -4485,6 +4751,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
       return;
     }
+    // All remaining inbound host responses & sync messages MUST originate from HOST_PARENT.
+    if (evt.source !== HOST_PARENT) return;
     if (msg.type === 'tavern:worldbookResponse' && typeof msg.requestId === 'string') {
       const pending = PENDING_WB_REQS.get(msg.requestId);
       if (pending) {
@@ -4528,7 +4796,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:presetSync') {
-      const prevActive = ACTIVE_PRESET_NAME;
+      const prevConfirmed = LAST_CONFIRMED_PRESET_NAME;
       if (Array.isArray(msg.presetNames)) PRESET_NAMES = msg.presetNames.slice();
       if (typeof msg.activePresetName === 'string') ACTIVE_PRESET_NAME = msg.activePresetName;
       if (msg.activePresetData && typeof msg.activePresetData === 'object') {
@@ -4545,9 +4813,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (CHAR) CHAR_REGEX_CACHE.set(CHAR, cloneDeep(msg.charRegexes));
       }
       syncLiveRegexScriptsFromBuckets();
-      if (ACTIVE_PRESET_NAME && ACTIVE_PRESET_NAME !== prevActive) {
-        emitLocal(eventTypes.PRESET_CHANGED, [{ apiId: 'openai', name: ACTIVE_PRESET_NAME }]);
-        emitLocal(eventTypes.OAI_PRESET_CHANGED_AFTER, [{ name: ACTIVE_PRESET_NAME }]);
+      if (ACTIVE_PRESET_NAME !== prevConfirmed) {
+        LAST_CONFIRMED_PRESET_NAME = ACTIVE_PRESET_NAME;
+        if (ACTIVE_PRESET_NAME) {
+          emitLocal(eventTypes.PRESET_CHANGED, [{ apiId: 'openai', name: ACTIVE_PRESET_NAME }]);
+          emitLocal(eventTypes.OAI_PRESET_CHANGED_AFTER, [{ name: ACTIVE_PRESET_NAME }]);
+        }
       }
       return;
     }

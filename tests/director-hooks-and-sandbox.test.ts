@@ -497,10 +497,10 @@ describe('sandbox-shim inline script escape safety', () => {
     const shimJs = doc.slice(firstOpen + '<script>'.length, firstClose);
 
     const posted: Array<Record<string, unknown>> = [];
-    const msgListeners: Array<(evt: { data: unknown }) => void> = [];
+    const msgListeners: Array<(evt: { data: unknown; source?: unknown }) => void> = [];
     const fakeWindow: Record<string, unknown> = {
       parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
-      addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+      addEventListener: (type: string, fn: (evt: { data: unknown; source?: unknown }) => void) => {
         if (type === 'message') msgListeners.push(fn);
       },
       innerHeight: 600,
@@ -603,7 +603,7 @@ describe('sandbox-shim inline script escape safety', () => {
     TH.eventOn(TH.tavern_events.GENERATION_ENDED, (id: number) => order.push(`second:${id}`));
     TH.eventMakeFirst(TH.tavern_events.GENERATION_ENDED, (id: number) => order.push(`first:${id}`));
     for (const l of msgListeners) {
-      l({ data: { type: 'tavern:statSync', statData: { hp: 70 }, turnCountChanged: true, lastMessageId: 3 } });
+      l({ source: fakeWindow.parent, data: { type: 'tavern:statSync', statData: { hp: 70 }, turnCountChanged: true, lastMessageId: 3 } });
     }
     expect(order).toEqual(['first:3', 'second:3']);
 
@@ -646,7 +646,7 @@ describe('sandbox-shim inline script escape safety', () => {
     const shimJs = doc.slice(firstOpen + '<script>'.length, firstClose);
 
     const posted: Array<Record<string, unknown>> = [];
-    const msgListeners: Array<(evt: { data: unknown }) => void> = [];
+    const msgListeners: Array<(evt: { data: unknown; source?: unknown }) => void> = [];
     const fakeWindow: Record<string, unknown> = {
       parent: {
         postMessage: (msg: Record<string, unknown>) => {
@@ -656,13 +656,13 @@ describe('sandbox-shim inline script escape safety', () => {
             const entries = found ? [{ uid: '99', name: 'BigEntry', content: 'A'.repeat(1000), keys: ['big'], enabled: true }] : [];
             setTimeout(() => {
               for (const l of msgListeners) {
-                l({ data: { type: 'tavern:worldbookResponse', requestId: msg.requestId, bookName: msg.bookName, found, entries } });
+                l({ source: fakeWindow.parent, data: { type: 'tavern:worldbookResponse', requestId: msg.requestId, bookName: msg.bookName, found, entries } });
               }
             }, 0);
           }
         },
       },
-      addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+      addEventListener: (type: string, fn: (evt: { data: unknown; source?: unknown }) => void) => {
         if (type === 'message') msgListeners.push(fn);
       },
       innerHeight: 600,
@@ -712,10 +712,10 @@ describe('sandbox-shim inline script escape safety', () => {
     const firstClose = doc.indexOf('</script>');
     const shimJs = doc.slice(firstOpen + '<script>'.length, firstClose);
 
-    const msgListeners: Array<(evt: { data: unknown }) => void> = [];
+    const msgListeners: Array<(evt: { data: unknown; source?: unknown }) => void> = [];
     const fakeWindow: Record<string, unknown> = {
       parent: { postMessage: () => {} },
-      addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+      addEventListener: (type: string, fn: (evt: { data: unknown; source?: unknown }) => void) => {
         if (type === 'message') msgListeners.push(fn);
       },
       innerHeight: 600,
@@ -746,7 +746,7 @@ describe('sandbox-shim inline script escape safety', () => {
     TH.insertOrAssignVariables('hp', 85);
     expect(varUpdCount).toBe(1);
     for (const l of msgListeners) {
-      l({ data: { type: 'tavern:statSync', statData: { hp: 85 }, turnCountChanged: false, lastMessageId: 2 } });
+      l({ source: fakeWindow.parent, data: { type: 'tavern:statSync', statData: { hp: 85 }, turnCountChanged: false, lastMessageId: 2 } });
     }
     expect(varUpdCount).toBe(1);
     expect(msgRecvCount).toBe(0);
@@ -754,6 +754,7 @@ describe('sandbox-shim inline script escape safety', () => {
     // P1-1: New turn sync updates CHAT & LAST_MESSAGE_ID BEFORE firing MESSAGE_RECEIVED
     for (const l of msgListeners) {
       l({
+        source: fakeWindow.parent,
         data: {
           type: 'tavern:statSync',
           statData: { hp: 70 },
@@ -836,13 +837,13 @@ describe('sandbox-shim inline script escape safety', () => {
 
     const posted: Array<Record<string, unknown>> = [];
     const warns: unknown[][] = [];
-    const msgListeners: Array<(evt: { data: unknown }) => void> = [];
+    const msgListeners: Array<(evt: { data: unknown; source?: unknown }) => void> = [];
     const fakeWindow: Record<string, unknown> = {
       parent: {
         postMessage: (msg: Record<string, unknown>) => posted.push(msg),
         __TAVERN_YAML__: { ...jsYaml, parse: jsYaml.load, stringify: jsYaml.dump },
       },
-      addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+      addEventListener: (type: string, fn: (evt: { data: unknown; source?: unknown }) => void) => {
         if (type === 'message') msgListeners.push(fn);
       },
       innerHeight: 600,
@@ -910,10 +911,11 @@ describe('sandbox-shim inline script escape safety', () => {
 
     // First statSync triggers initialization, second triggers update lifecycle
     for (const l of msgListeners) {
-      l({ data: { type: 'tavern:statSync', statData: { hp: 75, gold: 200 }, turnCountChanged: false, lastMessageId: 2 } });
+      l({ source: fakeWindow.parent, data: { type: 'tavern:statSync', statData: { hp: 75, gold: 200 }, turnCountChanged: false, lastMessageId: 2 } });
     }
     for (const l of msgListeners) {
       l({
+        source: fakeWindow.parent,
         data: {
           type: 'tavern:statSync',
           statData: { hp: 60, gold: 250 },
@@ -966,10 +968,10 @@ describe('sandbox-shim inline script escape safety', () => {
       });
       const shim = doc.slice(doc.indexOf('<script>') + '<script>'.length, doc.indexOf('</script>'));
       const posted: Array<Record<string, unknown>> = [];
-      const listeners: Array<(e: { data: unknown }) => void> = [];
+      const listeners: Array<(e: { data: unknown; source?: unknown }) => void> = [];
       const win: Record<string, unknown> = {
         parent: { postMessage: (m: Record<string, unknown>) => posted.push(m) },
-        addEventListener: (ev: string, fn: (e: { data: unknown }) => void) => {
+        addEventListener: (ev: string, fn: (e: { data: unknown; source?: unknown }) => void) => {
           if (ev === 'message') listeners.push(fn);
         },
         removeEventListener: () => {},
@@ -1000,7 +1002,7 @@ describe('sandbox-shim inline script escape safety', () => {
       return {
         TH: win.TavernHelper as any,
         posted,
-        deliver: (data: Record<string, unknown>) => listeners.forEach((l) => l({ data })),
+        deliver: (data: Record<string, unknown>) => listeners.forEach((l) => l({ source: win.parent, data })),
       };
     };
 

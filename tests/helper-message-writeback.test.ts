@@ -23,7 +23,7 @@ function bootShim(options: BootOptions) {
   const shimJs = doc.slice(firstOpen + '<script>'.length, firstClose);
 
   const posted: Array<Record<string, unknown>> = [];
-  const listeners: Array<(evt: { data: unknown }) => void> = [];
+  const listeners: Array<(evt: { data: unknown; source?: unknown }) => void> = [];
   const fetchCalls: Array<{ url: string; body?: string }> = [];
 
   const parentChat = options.chat.map((row, index) => ({
@@ -48,7 +48,7 @@ function bootShim(options: BootOptions) {
       postMessage: (msg: Record<string, unknown>) => posted.push(msg),
       SillyTavern: { getContext: () => ({ chat: parentChat }) },
     },
-    addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+    addEventListener: (type: string, fn: (evt: { data: unknown; source?: unknown }) => void) => {
       if (type === 'message') listeners.push(fn);
     },
     innerHeight: 600,
@@ -101,7 +101,9 @@ async function runShim(options: BootOptions) {
   vm.runInContext(boot.shimJs, sandbox);
   const TH = (boot.context.window as Record<string, any>).TavernHelper as Record<string, any>;
   const reply = (data: Record<string, unknown>) => {
-    for (const listener of boot.listeners) listener({ data });
+    for (const listener of boot.listeners) {
+      listener({ data, source: (boot.context.window as Record<string, unknown>).parent });
+    }
   };
   const hostEvent = (event: string, args: unknown[] = []) => {
     const data = { type: 'tavern:hostEvent', event, args };

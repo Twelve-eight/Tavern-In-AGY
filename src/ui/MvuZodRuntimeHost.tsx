@@ -18,17 +18,43 @@ import {
 import type { HostToastrOptions, ToastLevel } from './st-host-toast';
 import type { CardFrontendPayload } from './TavernFrontendHost';
 
+export interface PrepareGenerationOptions {
+  priorPrompts?: ScriptInjectedPrompt[];
+  idPrefix?: string;
+  timeoutMs?: number;
+}
+
 export interface MvuZodRuntimeHandle {
   previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
-  prepareGeneration: (userText: string, generationType?: string, emitHostEvents?: boolean) => Promise<ScriptInjectedPrompt[]>;
+  prepareGeneration: (
+    userText: string,
+    generationType?: string,
+    emitHostEvents?: boolean,
+    options?: PrepareGenerationOptions,
+  ) => Promise<ScriptInjectedPrompt[]>;
+}
+
+/** Deterministic full-content FNV-1a dual-32-bit fingerprint (detects mid-file equal-length edits). */
+function hashFullContent(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
 }
 
 interface MvuZodRuntimeHostProps {
   ref?: React.Ref<MvuZodRuntimeHandle>;
   scopeMode?: 'scoped' | 'global';
+  allowHostDomMount?: boolean;
   runtimeRevision?: number;
-  onScriptButtonsSync?: (scriptId: string, buttons: TavernHelperScriptButton[]) => void;
+  onScriptButtonsSync?: (scriptId: string, buttons: TavernHelperScriptButton[], scopeMode: 'scoped' | 'global') => void;
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
   onReadyChange?: (ready: boolean) => void;
@@ -80,6 +106,7 @@ interface MvuZodRuntimeHostProps {
 export function MvuZodRuntimeHost({
   ref,
   scopeMode = 'scoped',
+  allowHostDomMount = false,
   runtimeRevision = 0,
   onScriptButtonsSync,
   onApiProxy,
@@ -117,25 +144,91 @@ export function MvuZodRuntimeHost({
   const iframeLoadedRef = useRef<boolean>(false);
   const pendingPreparesRef = useRef(new Map<string, { resolve: (prompts: ScriptInjectedPrompt[]) => void; timer: number }>());
   const prepareSeqRef = useRef(0);
+  const callbacksRef = useRef({
+    scopeMode,
+    onScriptButtonsSync,
+    onApiProxy,
+    onExportFile,
+    onReadyChange,
+    onUpdateStatData,
+    onSettlementPreview,
+    onGetWorldbook,
+    onReplaceWorldbook,
+    onGetPreset,
+    onReplacePreset,
+    onLoadPreset,
+    onDeletePreset,
+    onRenamePreset,
+    onGetRegexes,
+    onReplaceRegexes,
+    onSendSlashOrMessage,
+    onSelectGreeting,
+    onToast,
+    onToastClear,
+    onMutateMessages,
+    onSchemaCountChange,
+    onScriptError,
+    onNotice,
+  });
+  callbacksRef.current = {
+    scopeMode,
+    onScriptButtonsSync,
+    onApiProxy,
+    onExportFile,
+    onReadyChange,
+    onUpdateStatData,
+    onSettlementPreview,
+    onGetWorldbook,
+    onReplaceWorldbook,
+    onGetPreset,
+    onReplacePreset,
+    onLoadPreset,
+    onDeletePreset,
+    onRenamePreset,
+    onGetRegexes,
+    onReplaceRegexes,
+    onSendSlashOrMessage,
+    onSelectGreeting,
+    onToast,
+    onToastClear,
+    onMutateMessages,
+    onSchemaCountChange,
+    onScriptError,
+    onNotice,
+  };
   useImperativeHandle(ref, () => ({
     previewSettlement(turnId) {
-      if (onSettlementPreview) iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:previewSettlement', turnId }, '*');
+      if (callbacksRef.current.onSettlementPreview) {
+        iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:previewSettlement', turnId }, '*');
+      }
     },
     clickButton(scriptId, buttonName) {
       iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:scriptButtonClick', scriptId, buttonName }, '*');
     },
-    prepareGeneration(userText, generationType = 'normal', emitHostEvents = true) {
+    prepareGeneration(userText, generationType = 'normal', emitHostEvents = true, options) {
       const target = iframeRef.current?.contentWindow;
       if (!target || !iframeLoadedRef.current) return Promise.resolve([]);
       const requestId = `prep-${++prepareSeqRef.current}-${Date.now()}`;
+      const timeoutMs = typeof options?.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 195_000;
       return new Promise<ScriptInjectedPrompt[]>((resolve) => {
         const timer = window.setTimeout(() => {
           pendingPreparesRef.current.delete(requestId);
           resolve([]);
-        }, 195_000);
+        }, timeoutMs);
         pendingPreparesRef.current.set(requestId, { resolve, timer });
         try {
-          target.postMessage({ type: 'tavern:prepareGeneration', requestId, userText, generationType, emitHostEvents }, '*');
+          target.postMessage(
+            {
+              type: 'tavern:prepareGeneration',
+              requestId,
+              userText,
+              generationType,
+              emitHostEvents,
+              priorPrompts: options?.priorPrompts,
+              idPrefix: options?.idPrefix,
+            },
+            '*',
+          );
         } catch {
           window.clearTimeout(timer);
           pendingPreparesRef.current.delete(requestId);
@@ -143,18 +236,29 @@ export function MvuZodRuntimeHost({
         }
       });
     },
-  }), [onSettlementPreview]);
+  }), []);
   const lastPushedJsonRef = useRef<string>('');
   const bakedStatJsonRef = useRef<string>('');
   const latestStatDataRef = useRef<Record<string, unknown>>(statData ?? {});
+  const latestFrontendRef = useRef<CardFrontendPayload | null>(frontend);
+  const bakedSyncSigsRef = useRef<{ card: string; preset: string; worldbook: string }>({
+    card: '',
+    preset: '',
+    worldbook: '',
+  });
+  const lastPushedSyncSigsRef = useRef<{ card: string; preset: string; worldbook: string }>({
+    card: '',
+    preset: '',
+    worldbook: '',
+  });
   const lastTurnIndex = storyTurns.at(-1)?.index ?? 0;
   const scopeKey = JSON.stringify([chatSlot, activeGreetingIndex, storyTurns.at(-1)?.turnId]);
   const prevScopeRef = useRef(scopeKey);
   const prevTurnIndexRef = useRef(lastTurnIndex);
   const prevChatSlotRef = useRef<string | undefined>(chatSlot);
-  const widgetId = useMemo(() => `mvuzod-${Math.random().toString(36).slice(2, 9)}`, []);
 
   latestStatDataRef.current = statData ?? {};
+  latestFrontendRef.current = frontend;
 
   const enabledScripts = frontend?.helperScripts ?? [];
   const scriptsSignature = useMemo(() => {
@@ -163,16 +267,52 @@ export function MvuZodRuntimeHost({
       s.id,
       s.name,
       s.content.length,
-      s.content.slice(0, 64),
-      s.content.slice(-64),
+      s.contentHash || hashFullContent(s.content),
       s.button,
     ]);
     // Global scripts stay alive across card/preset switches; scoped scripts track cardId & script list.
     if (scopeMode === 'global') {
-      return JSON.stringify(['global', runtimeRevision, scriptKey]);
+      return JSON.stringify(['global', Boolean(allowHostDomMount), runtimeRevision, scriptKey]);
     }
-    return JSON.stringify([frontend.cardId, runtimeRevision, scriptKey]);
-  }, [frontend, enabledScripts, runtimeRevision, scopeMode]);
+    return JSON.stringify([frontend.cardId, Boolean(allowHostDomMount), runtimeRevision, scriptKey]);
+  }, [frontend, enabledScripts, runtimeRevision, scopeMode, allowHostDomMount]);
+
+  const widgetSeqRef = useRef(0);
+  // Generate a fresh unique widgetId per scriptsSignature/userName remount so an unloading iframe's
+  // pagehide cleanup can never delete host DOM mounted by the newly loaded iframe.
+  const widgetId = useMemo(
+    () => `mvuzod-${scopeMode}-${++widgetSeqRef.current}-${Math.random().toString(36).slice(2, 8)}`,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [scriptsSignature, userName, scopeMode],
+  );
+
+  const computeCardSyncSig = (fe: CardFrontendPayload | null): string => {
+    if (!fe) return '';
+    return stableStringify({
+      cardId: fe.cardId ?? '',
+      charName: fe.cardName ?? 'Character',
+      charData: fe.charData ?? null,
+      customExtensions: fe.customExtensions ?? {},
+      charWorldbookName: fe.charWorldbookName ?? null,
+      worldbookNames: fe.worldbookNames ?? [],
+      charRegexes: fe.charRegexes ?? [],
+    });
+  };
+  const computePresetSyncSig = (fe: CardFrontendPayload | null): string => {
+    if (!fe) return '';
+    return stableStringify({
+      presetNames: fe.presetNames,
+      activePresetName: fe.activePresetName ?? '',
+      activePresetData: fe.activePresetData ?? null,
+      globalRegexes: fe.globalRegexes,
+      presetRegexes: fe.presetRegexes,
+      charRegexes: fe.charRegexes,
+    });
+  };
+  const computeWorldbookSyncSig = (fe: CardFrontendPayload | null): string => {
+    if (!fe?.worldbooks) return '';
+    return stableStringify(fe.worldbooks);
+  };
 
   const cleanupTaggedParentElements = (id: string) => {
     if (typeof document === 'undefined' || !id) return;
@@ -195,47 +335,49 @@ export function MvuZodRuntimeHost({
       pending.resolve([]);
     }
     pendingPreparesRef.current.clear();
-    onReadyChange?.(false);
-    onSchemaCountChange?.(0);
+    callbacksRef.current.onReadyChange?.(false);
+    callbacksRef.current.onSchemaCountChange?.(0);
     iframeLoadedRef.current = false;
     lastPushedJsonRef.current = '';
+    lastPushedSyncSigsRef.current = { card: '', preset: '', worldbook: '' };
     prevTurnIndexRef.current = lastTurnIndex;
     prevScopeRef.current = scopeKey;
     return () => {
       cleanupTaggedParentElements(widgetId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scriptsSignature, userName, onSchemaCountChange, onReadyChange, widgetId]);
+  }, [widgetId]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
+      const cb = callbacksRef.current;
       if (msg.type === 'tavern:alert' && typeof msg.text === 'string') {
-        onNotice?.(msg.text);
+        cb.onNotice?.(msg.text);
       } else if (msg.type === 'tavern:toast' && typeof msg.text === 'string') {
         const level: ToastLevel =
           msg.level === 'success' || msg.level === 'warning' || msg.level === 'error' ? msg.level : 'info';
-        onToast?.(
+        cb.onToast?.(
           level,
           msg.text,
           typeof msg.title === 'string' ? msg.title : undefined,
           msg.options && typeof msg.options === 'object' ? (msg.options as HostToastrOptions) : undefined,
         );
       } else if (msg.type === 'tavern:toastClear') {
-        onToastClear?.();
+        cb.onToastClear?.();
       } else if (msg.type === 'tavern:slash' && typeof msg.cmd === 'string') {
         const parsed = parseSlashCommandToMessage(msg.cmd);
-        if (parsed && onSendSlashOrMessage) {
-          onSendSlashOrMessage(parsed);
+        if (parsed && cb.onSendSlashOrMessage) {
+          cb.onSendSlashOrMessage(parsed);
         }
       } else if (msg.type === 'tavern:selectGreeting' && typeof msg.index === 'number') {
-        onSelectGreeting?.(msg.index);
+        cb.onSelectGreeting?.(msg.index);
       } else if (msg.type === 'tavern:apiProxy') {
-        void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+        void replyToApiProxy(evt.source as Window, msg, cb.onApiProxy);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
-        void onExportFile?.({
+        void cb.onExportFile?.({
           filename: msg.filename,
           content: msg.content,
           encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
@@ -250,22 +392,22 @@ export function MvuZodRuntimeHost({
           pending.resolve(prompts);
         }
       } else if (msg.type === 'tavern:scriptButtonsSync' && typeof msg.scriptId === 'string' && Array.isArray(msg.buttons)) {
-        onScriptButtonsSync?.(msg.scriptId, normalizeScriptButtons(msg.buttons));
+        cb.onScriptButtonsSync?.(msg.scriptId, normalizeScriptButtons(msg.buttons), cb.scopeMode);
       } else if (msg.type === 'tavern:schemaRegistered' && typeof msg.count === 'number') {
-        onSchemaCountChange?.(msg.count);
+        cb.onSchemaCountChange?.(msg.count);
       } else if (msg.type === 'tavern:settlementPreview' && msg.statData && typeof msg.statData === 'object') {
-        onSettlementPreview?.(msg.statData, msg.scope);
+        cb.onSettlementPreview?.(msg.statData, msg.scope);
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         const nextJson = stableStringify(msg.statData);
         if (msg.scope?.messageVariables || nextJson !== lastPushedJsonRef.current) {
           lastPushedJsonRef.current = nextJson;
-          onUpdateStatData(msg.statData as Record<string, unknown>, msg.scope);
+          cb.onUpdateStatData(msg.statData as Record<string, unknown>, msg.scope);
         }
       } else if (msg.type === 'tavern:worldbookGet' && typeof msg.requestId === 'string' && typeof msg.bookName === 'string') {
         const reqId = msg.requestId;
         const bName = msg.bookName;
-        if (onGetWorldbook) {
-          onGetWorldbook(bName).then((res) => {
+        if (cb.onGetWorldbook) {
+          cb.onGetWorldbook(bName).then((res) => {
             try {
               iframeRef.current?.contentWindow?.postMessage(
                 { type: 'tavern:worldbookResponse', requestId: reqId, bookName: bName, found: res.found, entries: res.entries },
@@ -286,7 +428,7 @@ export function MvuZodRuntimeHost({
           }
         }
       } else if (msg.type === 'tavern:worldbookReplace' && typeof msg.bookName === 'string' && Array.isArray(msg.entries)) {
-        onReplaceWorldbook?.(msg.bookName, msg.entries as SandboxWorldbookEntry[], Boolean(msg.allowEmpty));
+        cb.onReplaceWorldbook?.(msg.bookName, msg.entries as SandboxWorldbookEntry[], Boolean(msg.allowEmpty));
       } else if (msg.type === 'tavern:presetGet' && typeof msg.requestId === 'string' && typeof msg.name === 'string') {
         const reqId = msg.requestId;
         const pName = msg.name;
@@ -300,8 +442,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onGetPreset) {
-          void onGetPreset(pName).then(
+        if (cb.onGetPreset) {
+          void cb.onGetPreset(pName).then(
             (res) => reply(res.found, res.preset),
             () => reply(false, null),
           );
@@ -320,8 +462,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onReplacePreset) {
-          void onReplacePreset(msg.name, msg.preset as Record<string, unknown>, Boolean(msg.createIfMissing)).then(reply, () => reply({ ok: false }));
+        if (cb.onReplacePreset) {
+          void cb.onReplacePreset(msg.name, msg.preset as Record<string, unknown>, Boolean(msg.createIfMissing)).then(reply, () => reply({ ok: false }));
         } else {
           reply({ ok: false });
         }
@@ -337,8 +479,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onLoadPreset) {
-          void onLoadPreset(msg.name).then(reply, () => reply(false));
+        if (cb.onLoadPreset) {
+          void cb.onLoadPreset(msg.name).then(reply, () => reply(false));
         } else {
           reply(false);
         }
@@ -354,8 +496,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onDeletePreset) {
-          void onDeletePreset(msg.name).then(reply, () => reply(false));
+        if (cb.onDeletePreset) {
+          void cb.onDeletePreset(msg.name).then(reply, () => reply(false));
         } else {
           reply(false);
         }
@@ -371,8 +513,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onRenamePreset) {
-          void onRenamePreset(msg.name, msg.newName).then(reply, () => reply(false));
+        if (cb.onRenamePreset) {
+          void cb.onRenamePreset(msg.name, msg.newName).then(reply, () => reply(false));
         } else {
           reply(false);
         }
@@ -389,8 +531,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onGetRegexes) {
-          void onGetRegexes(scope, typeof msg.targetName === 'string' ? msg.targetName : undefined).then(
+        if (cb.onGetRegexes) {
+          void cb.onGetRegexes(scope, typeof msg.targetName === 'string' ? msg.targetName : undefined).then(
             (res) => reply(res.found, res.regexes),
             () => reply(false, []),
           );
@@ -410,8 +552,8 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (onReplaceRegexes) {
-          void onReplaceRegexes(scope, msg.regexes as Record<string, unknown>[], typeof msg.targetName === 'string' ? msg.targetName : undefined).then(reply, () => reply({ ok: false }));
+        if (cb.onReplaceRegexes) {
+          void cb.onReplaceRegexes(scope, msg.regexes as Record<string, unknown>[], typeof msg.targetName === 'string' ? msg.targetName : undefined).then(reply, () => reply({ ok: false }));
         } else {
           reply({ ok: false });
         }
@@ -428,24 +570,24 @@ export function MvuZodRuntimeHost({
             // ignore
           }
         };
-        if (!onMutateMessages) {
+        if (!cb.onMutateMessages) {
           reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
         } else if (ops.length === 0) {
           reply([]);
         } else {
-          void onMutateMessages(ops).then(reply, (error) => {
+          void cb.onMutateMessages(ops).then(reply, (error) => {
             reply(ops.map(() => ({ ok: false, reason: String(error) })));
           });
         }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
-        onScriptError?.(typeof msg.scriptName === 'string' ? msg.scriptName : 'script', msg.message);
+        cb.onScriptError?.(typeof msg.scriptName === 'string' ? msg.scriptName : 'script', msg.message);
       }
     };
     window.addEventListener('message', onMessage);
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onGetPreset, onReplacePreset, onLoadPreset, onDeletePreset, onRenamePreset, onGetRegexes, onReplaceRegexes, onSendSlashOrMessage, onSelectGreeting, onToast, onToastClear, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+  }, [widgetId]);
 
   // Only abort in-flight prepareGeneration calls when the host actually unmounts,
   // never when callback props re-bind during a turn or stat update.
@@ -482,6 +624,8 @@ export function MvuZodRuntimeHost({
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current || !frontend?.worldbooks) return;
+    const sig = computeWorldbookSyncSig(frontend);
+    lastPushedSyncSigsRef.current.worldbook = sig;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: 'tavern:worldbookSync', worldbooks: frontend.worldbooks },
@@ -494,6 +638,8 @@ export function MvuZodRuntimeHost({
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current || !frontend) return;
+    const sig = computeCardSyncSig(frontend);
+    lastPushedSyncSigsRef.current.card = sig;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         {
@@ -524,6 +670,8 @@ export function MvuZodRuntimeHost({
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current || !frontend) return;
+    const sig = computePresetSyncSig(frontend);
+    lastPushedSyncSigsRef.current.preset = sig;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         {
@@ -558,9 +706,16 @@ export function MvuZodRuntimeHost({
   const srcDoc = useMemo(() => {
     if (!frontend || enabledScripts.length === 0) return '';
     bakedStatJsonRef.current = stableStringify(statData ?? {});
+    bakedSyncSigsRef.current = {
+      card: computeCardSyncSig(frontend),
+      preset: computePresetSyncSig(frontend),
+      worldbook: computeWorldbookSyncSig(frontend),
+    };
     const html = buildHelperScriptsStageHtml(enabledScripts);
     return buildSandboxedSrcDoc(html, {
       helperRuntime: true,
+      allowHostDomMount: Boolean(allowHostDomMount),
+      scopeMode,
       previewSettlement: Boolean(onSettlementPreview),
       widgetId,
       cardId: frontend.cardId,
@@ -585,20 +740,21 @@ export function MvuZodRuntimeHost({
       charRegexes: frontend.charRegexes,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scriptsSignature, widgetId, userName]);
+  }, [scriptsSignature, widgetId, userName, allowHostDomMount, scopeMode]);
 
   if (!srcDoc) return null;
 
   return (
     <iframe
-      key={scriptsSignature}
+      key={widgetId}
       ref={iframeRef}
       title="MVU Zod Background Sandbox"
       sandbox="allow-scripts allow-same-origin allow-downloads"
       srcDoc={srcDoc}
       onLoad={() => {
         iframeLoadedRef.current = true;
-        onReadyChange?.(true);
+        callbacksRef.current.onReadyChange?.(true);
+        const targetWin = iframeRef.current?.contentWindow;
         const turnCountChanged = lastTurnIndex !== prevTurnIndexRef.current;
         const scopeChanged = scopeKey !== prevScopeRef.current;
         prevTurnIndexRef.current = lastTurnIndex;
@@ -610,7 +766,7 @@ export function MvuZodRuntimeHost({
         if (turnCountChanged || scopeChanged || (curJson !== bakedStatJsonRef.current && curJson !== lastPushedJsonRef.current)) {
           lastPushedJsonRef.current = curJson;
           try {
-            iframeRef.current?.contentWindow?.postMessage(
+            targetWin?.postMessage(
               { type: 'tavern:statSync', statData: latest, turnCountChanged, lastMessageId: lastTurnIndex, latestTurn: storyTurns.at(-1), chatSlot, activeGreetingIndex },
               '*',
             );
@@ -619,6 +775,63 @@ export function MvuZodRuntimeHost({
           }
         } else if (!lastPushedJsonRef.current) {
           lastPushedJsonRef.current = curJson;
+        }
+        // Replay any cardSync / presetSync / worldbookSync updates that arrived while the iframe was loading.
+        const latestFe = latestFrontendRef.current;
+        if (latestFe && targetWin) {
+          const curCardSig = computeCardSyncSig(latestFe);
+          if (curCardSig && curCardSig !== bakedSyncSigsRef.current.card && curCardSig !== lastPushedSyncSigsRef.current.card) {
+            lastPushedSyncSigsRef.current.card = curCardSig;
+            try {
+              targetWin.postMessage(
+                {
+                  type: 'tavern:cardSync',
+                  cardId: latestFe.cardId ?? '',
+                  charName: latestFe.cardName ?? 'Character',
+                  charData: latestFe.charData ?? null,
+                  customExtensions: latestFe.customExtensions ?? {},
+                  charWorldbookName: latestFe.charWorldbookName ?? null,
+                  worldbookNames: latestFe.worldbookNames ?? [],
+                  charRegexes: latestFe.charRegexes ?? [],
+                },
+                '*',
+              );
+            } catch {
+              // ignore
+            }
+          }
+          const curPresetSig = computePresetSyncSig(latestFe);
+          if (curPresetSig && curPresetSig !== bakedSyncSigsRef.current.preset && curPresetSig !== lastPushedSyncSigsRef.current.preset) {
+            lastPushedSyncSigsRef.current.preset = curPresetSig;
+            try {
+              targetWin.postMessage(
+                {
+                  type: 'tavern:presetSync',
+                  presetNames: latestFe.presetNames,
+                  activePresetName: latestFe.activePresetName ?? '',
+                  activePresetData: latestFe.activePresetData ?? null,
+                  globalRegexes: latestFe.globalRegexes,
+                  presetRegexes: latestFe.presetRegexes,
+                  charRegexes: latestFe.charRegexes,
+                },
+                '*',
+              );
+            } catch {
+              // ignore
+            }
+          }
+          const curWbSig = computeWorldbookSyncSig(latestFe);
+          if (curWbSig && curWbSig !== bakedSyncSigsRef.current.worldbook && curWbSig !== lastPushedSyncSigsRef.current.worldbook && latestFe.worldbooks) {
+            lastPushedSyncSigsRef.current.worldbook = curWbSig;
+            try {
+              targetWin.postMessage(
+                { type: 'tavern:worldbookSync', worldbooks: latestFe.worldbooks },
+                '*',
+              );
+            } catch {
+              // ignore
+            }
+          }
         }
       }}
       style={{ display: 'none', width: 0, height: 0, border: 0 }}

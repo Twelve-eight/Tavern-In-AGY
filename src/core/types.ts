@@ -301,6 +301,8 @@ export interface ChatSlotSummary {
 export interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
+  /** Explicit opt-in allowing trusted TavernHelper scripts to mount host DOM widgets/popups/extensions menu (default false) */
+  allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
   activeCardId: string | null;
@@ -360,6 +362,7 @@ export function createDefaultConfig(): TavernConfig {
   return {
     enabled: true,
     allowExternalApiProxy: false,
+    allowHostDomHelperMount: false,
     userName: 'User',
     userPersona: '',
     activeCardId: null,

@@ -2,6 +2,7 @@
  * SillyTavern-compatible Popup / callGenericPopup implementation for TavernInAGY.
  * Handles cross-realm DOM nodes / jQuery collections passed from sandbox iframes.
  */
+import { escapeHtmlText, sanitizeHostHtml } from './html-sanitizer';
 
 export const POPUP_TYPE = {
   TEXT: 1,
@@ -38,7 +39,8 @@ export interface PopupCustomInput {
   id: string;
   label: string;
   tooltip?: string;
-  defaultState?: boolean;
+  type?: 'checkbox' | 'text' | 'textarea' | 'number';
+  defaultState?: boolean | string | number;
 }
 
 export interface GenericPopupOptions {
@@ -67,18 +69,27 @@ export function isCrossRealmNode(value: unknown): value is Node {
     value &&
       typeof value === 'object' &&
       typeof (value as { nodeType?: unknown }).nodeType === 'number' &&
-      typeof (value as { nodeName?: unknown }).nodeName === 'string',
+      typeof (value as { nodeName?: unknown }).nodeName === 'string' &&
+      typeof (value as { cloneNode?: unknown }).cloneNode === 'function',
   );
+}
+
+function safeAppendNode(container: HTMLElement, node: Node): void {
+  try {
+    container.appendChild(node);
+  } catch {
+    // Fallback gracefully if a cross-realm or pseudo node cannot be adopted
+  }
 }
 
 function appendContent(container: HTMLElement, content: unknown): void {
   if (content == null) return;
   if (typeof content === 'string') {
-    container.innerHTML = content;
+    container.innerHTML = sanitizeHostHtml(content, container.ownerDocument);
     return;
   }
   if (isCrossRealmNode(content)) {
-    container.appendChild(content);
+    safeAppendNode(container, content);
     return;
   }
   // jQuery-like wrapper or NodeList / array of nodes (cross-realm safe)
@@ -87,10 +98,10 @@ function appendContent(container: HTMLElement, content: unknown): void {
     for (let i = 0; i < maybeJq.length; i++) {
       const node = maybeJq[i];
       if (isCrossRealmNode(node)) {
-        container.appendChild(node);
+        safeAppendNode(container, node);
       } else if (typeof node === 'string') {
         const span = container.ownerDocument.createElement('span');
-        span.innerHTML = node;
+        span.innerHTML = sanitizeHostHtml(node, container.ownerDocument);
         container.appendChild(span);
       }
     }
@@ -109,8 +120,9 @@ export class Popup {
   value: unknown = null;
   dlg: HTMLDivElement | null = null;
   body: HTMLDivElement | null = null;
-  inputResults = new Map<string, boolean>();
+  inputResults = new Map<string, boolean | string>();
   private mainInputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
+  private lastFocus: HTMLElement | null = null;
   private resolver: ((value: unknown) => void) | null = null;
   private openPromise: Promise<unknown> | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -126,16 +138,20 @@ export class Popup {
 
   static show = {
     text(header: string, text: string, options: GenericPopupOptions = {}): Promise<unknown> {
-      const html = header ? `<h3>${header}</h3><div>${text}</div>` : text;
+      const safeText = sanitizeHostHtml(text);
+      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${safeText}</div>` : safeText;
       return callGenericPopup(html, POPUP_TYPE.TEXT, '', options);
     },
     confirm(header: string, text: string, options: GenericPopupOptions = {}): Promise<unknown> {
-      const html = header ? `<h3>${header}</h3><div>${text}</div>` : text;
+      const safeText = sanitizeHostHtml(text);
+      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${safeText}</div>` : safeText;
       return callGenericPopup(html, POPUP_TYPE.CONFIRM, '', options);
     },
-    input(header: string, text: string, defaultValue = '', options: GenericPopupOptions = {}): Promise<unknown> {
-      const html = header ? `<h3>${header}</h3><div>${text}</div>` : text;
-      return callGenericPopup(html, POPUP_TYPE.INPUT, defaultValue, options);
+    async input(header: string, text: string, defaultValue = '', options: GenericPopupOptions = {}): Promise<string | null> {
+      const safeText = sanitizeHostHtml(text);
+      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${safeText}</div>` : safeText;
+      const res = await callGenericPopup(html, POPUP_TYPE.INPUT, defaultValue, options);
+      return typeof res === 'string' ? res : null;
     },
     display(content: unknown, options: GenericPopupOptions = {}): Promise<unknown> {
       return callGenericPopup(content, POPUP_TYPE.DISPLAY, '', options);
@@ -178,24 +194,28 @@ export class Popup {
       'border-radius:10px',
       this.options.transparent
         ? 'background:transparent;border:none;box-shadow:none'
-        : 'background:var(--bg-card,#1b1b22);color:var(--text,#e6e6ec);border:1px solid var(--border,#353545);box-shadow:0 16px 48px rgba(0,0,0,0.55)',
+        : 'background:var(--ink-surface,#211e1a);color:var(--ink-text,#ccc3b4);border:1px solid var(--ink-border,#332f28);box-shadow:0 16px 48px rgba(0,0,0,0.55)',
       'box-sizing:border-box',
       'font-size:13px',
       'line-height:1.5',
       this.options.leftAlign ? 'text-align:left' : '',
     ].join(';');
 
-    const closeX = document.createElement('button');
-    closeX.type = 'button';
-    closeX.className = 'popup-button-close';
-    closeX.textContent = '×';
-    closeX.title = '关闭';
-    closeX.style.cssText =
-      'position:absolute;top:8px;right:10px;background:transparent;border:none;color:var(--text,#d4d4dc);font-size:18px;line-height:1;cursor:pointer;padding:2px 6px;opacity:0.75;';
-    closeX.onclick = () => {
-      void this.complete(POPUP_RESULT.CANCELLED);
-    };
-    dialog.appendChild(closeX);
+    const allowCloseX = this.type === POPUP_TYPE.DISPLAY || this.options.allowEscapeClose !== false;
+    if (allowCloseX) {
+      const closeX = document.createElement('button');
+      closeX.type = 'button';
+      closeX.className = 'popup-button-close';
+      closeX.textContent = '×';
+      closeX.title = '关闭';
+      closeX.style.cssText =
+        'position:absolute;top:8px;right:10px;background:transparent;border:none;color:var(--ink-text,#ccc3b4);font-size:18px;line-height:1;cursor:pointer;padding:2px 6px;opacity:0.75;';
+      closeX.onclick = () => {
+        if (this.type !== POPUP_TYPE.DISPLAY && this.options.allowEscapeClose === false) return;
+        void this.complete(POPUP_RESULT.CANCELLED);
+      };
+      dialog.appendChild(closeX);
+    }
 
     const body = document.createElement('div');
     body.className = 'popup-body';
@@ -225,7 +245,7 @@ export class Popup {
       inputEl.className = 'popup-input text_pole';
       inputEl.value = this.inputValue;
       inputEl.style.cssText =
-        'width:100%;margin-top:10px;padding:8px 10px;border-radius:6px;border:1px solid var(--border,#3c3c4f);background:var(--bg,#121218);color:var(--text,#ececf2);box-sizing:border-box;font-family:inherit;font-size:13px;';
+        'width:100%;margin-top:10px;padding:8px 10px;border-radius:6px;border:1px solid var(--ink-border-strong,#4a443b);background:var(--ink-bg,#191714);color:var(--ink-text-bright,#dfd7c8);box-sizing:border-box;font-family:inherit;font-size:13px;';
       this.mainInputEl = inputEl;
       body.appendChild(inputEl);
     }
@@ -235,22 +255,52 @@ export class Popup {
       inputsBox.className = 'popup-inputs';
       inputsBox.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:10px;';
       for (const ci of this.options.customInputs) {
-        const label = document.createElement('label');
-        label.style.cssText = 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;';
-        if (ci.tooltip) label.title = ci.tooltip;
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.id = ci.id;
-        cb.checked = Boolean(ci.defaultState);
-        this.inputResults.set(ci.id, cb.checked);
-        cb.onchange = () => {
+        const inputType = ci.type ?? 'checkbox';
+        if (inputType === 'checkbox') {
+          const label = document.createElement('label');
+          label.style.cssText = 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;';
+          if (ci.tooltip) label.title = ci.tooltip;
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.id = ci.id;
+          cb.checked = Boolean(ci.defaultState);
           this.inputResults.set(ci.id, cb.checked);
-        };
-        const span = document.createElement('span');
-        span.textContent = ci.label;
-        label.appendChild(cb);
-        label.appendChild(span);
-        inputsBox.appendChild(label);
+          cb.onchange = () => {
+            this.inputResults.set(ci.id, cb.checked);
+          };
+          const span = document.createElement('span');
+          span.textContent = ci.label;
+          label.appendChild(cb);
+          label.appendChild(span);
+          inputsBox.appendChild(label);
+        } else {
+          const label = document.createElement('label');
+          label.style.cssText = 'display:flex;flex-direction:column;gap:4px;font-size:12px;';
+          if (ci.tooltip) label.title = ci.tooltip;
+          const span = document.createElement('span');
+          span.textContent = ci.label;
+          label.appendChild(span);
+          const field =
+            inputType === 'textarea'
+              ? document.createElement('textarea')
+              : document.createElement('input');
+          if (!(field instanceof HTMLTextAreaElement)) {
+            field.type = inputType === 'number' ? 'number' : 'text';
+          }
+          field.id = ci.id;
+          field.className = 'text_pole';
+          field.value = ci.defaultState != null && typeof ci.defaultState !== 'boolean' ? String(ci.defaultState) : '';
+          field.style.cssText =
+            'width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--ink-border-strong,#4a443b);background:var(--ink-bg,#191714);color:var(--ink-text-bright,#dfd7c8);box-sizing:border-box;font-family:inherit;font-size:12px;';
+          this.inputResults.set(ci.id, field.value);
+          const syncField = () => {
+            this.inputResults.set(ci.id, field.value);
+          };
+          field.oninput = syncField;
+          field.onchange = syncField;
+          label.appendChild(field);
+          inputsBox.appendChild(label);
+        }
       }
       body.appendChild(inputsBox);
     }
@@ -274,7 +324,8 @@ export class Popup {
 
     const customButtons = (this.options.customButtons ?? []).map((entry, idx): PopupCustomButton => {
       if (typeof entry === 'string') {
-        return { text: entry, result: POPUP_RESULT.CUSTOM1 + idx };
+        // Match SillyTavern popup.js:289: string shorthand custom buttons resolve to `index + 2`.
+        return { text: entry, result: idx + 2 };
       }
       // Match SillyTavern popup.js: object customButtons without an explicit `result` invoke `action` without closing.
       return { ...entry };
@@ -286,7 +337,7 @@ export class Popup {
       el.className = ['menu_button', 'popup-button-custom', ...(btn.classes ?? [])].join(' ');
       el.textContent = btn.text;
       el.style.cssText =
-        'padding:6px 12px;border-radius:6px;border:1px solid var(--border,#44445a);background:transparent;color:var(--text,#e6e6ec);cursor:pointer;font-size:12px;';
+        'padding:6px 12px;border-radius:6px;border:1px solid var(--ink-border-strong,#4a443b);background:transparent;color:var(--ink-text,#ccc3b4);cursor:pointer;font-size:12px;';
       el.onclick = () => {
         try {
           btn.action?.();
@@ -310,9 +361,9 @@ export class Popup {
       cancelBtn.className = 'popup-button-cancel menu_button';
       cancelBtn.textContent = cancelLabel;
       cancelBtn.style.cssText =
-        'padding:6px 14px;border-radius:6px;border:1px solid var(--border,#44445a);background:transparent;color:var(--text,#d4d4dc);cursor:pointer;font-size:12px;';
+        'padding:6px 14px;border-radius:6px;border:1px solid var(--ink-border-strong,#4a443b);background:transparent;color:var(--ink-text,#ccc3b4);cursor:pointer;font-size:12px;';
       cancelBtn.onclick = () => {
-        void this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? false : POPUP_RESULT.NEGATIVE);
+        void this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? null : POPUP_RESULT.NEGATIVE);
       };
       footer.appendChild(cancelBtn);
     }
@@ -323,7 +374,7 @@ export class Popup {
       okBtn.className = 'popup-button-ok menu_button';
       okBtn.textContent = okLabel;
       okBtn.style.cssText =
-        'padding:6px 14px;border-radius:6px;border:1px solid var(--accent,#6c8cff);background:var(--accent,#5b7cfa);color:#fff;cursor:pointer;font-size:12px;font-weight:500;';
+        'padding:6px 14px;border-radius:6px;border:1px solid var(--ink-accent,#b8a383);background:var(--ink-accent,#b8a383);color:var(--ink-bg,#191714);cursor:pointer;font-size:12px;font-weight:500;';
       okBtn.onclick = () => {
         const val = this.type === POPUP_TYPE.INPUT ? (this.mainInputEl?.value ?? '') : POPUP_RESULT.AFFIRMATIVE;
         void this.complete(POPUP_RESULT.AFFIRMATIVE, val);
@@ -357,8 +408,8 @@ export class Popup {
     this.result = result;
     if (value !== undefined) {
       this.value = value;
-    } else if (this.type === POPUP_TYPE.INPUT && result === POPUP_RESULT.AFFIRMATIVE) {
-      this.value = this.mainInputEl?.value ?? '';
+    } else if (this.type === POPUP_TYPE.INPUT) {
+      this.value = result === POPUP_RESULT.AFFIRMATIVE ? (this.mainInputEl?.value ?? '') : null;
     } else {
       this.value = result;
     }
@@ -379,15 +430,25 @@ export class Popup {
       document.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
     }
-    if (this.dlg) {
-      this.dlg.remove();
-      this.dlg = null;
-    }
+    // Match SillyTavern popup.js:825-830: run onClose BEFORE removing DOM so handlers can inspect popup.dlg.
     if (typeof this.options.onClose === 'function') {
       try {
         await this.options.onClose(this);
       } catch {
         // ignore callback errors
+      }
+    }
+    if (this.dlg) {
+      this.dlg.remove();
+      this.dlg = null;
+    }
+    const prevFocus = this.lastFocus;
+    this.lastFocus = null;
+    if (prevFocus && typeof prevFocus.focus === 'function') {
+      try {
+        prevFocus.focus();
+      } catch {
+        // ignore focus restore errors
       }
     }
     const resolve = this.resolver;
@@ -402,7 +463,7 @@ export class Popup {
   }
 
   completeNegative(): Promise<void> {
-    return this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? false : POPUP_RESULT.NEGATIVE);
+    return this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? null : POPUP_RESULT.NEGATIVE);
   }
 
   completeCancelled(): Promise<void> {
@@ -420,6 +481,8 @@ export class Popup {
     if (!this.dlg) this.buildDom();
     this.closed = false;
     this.closing = false;
+    const active = document.activeElement;
+    this.lastFocus = active && typeof (active as HTMLElement).focus === 'function' ? (active as HTMLElement) : null;
     if (this.keydownHandler) {
       document.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
@@ -434,7 +497,28 @@ export class Popup {
         if (overlays.length > 0 && overlays[overlays.length - 1] !== this.dlg) return;
         if (e.key === 'Escape' && this.options.allowEscapeClose !== false) {
           e.preventDefault();
+          e.stopPropagation();
           void this.complete(POPUP_RESULT.CANCELLED);
+        } else if (e.key === 'Tab') {
+          const focusables = Array.from(
+            this.dlg.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          );
+          if (focusables.length > 0) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const current = document.activeElement as HTMLElement | null;
+            if (e.shiftKey) {
+              if (!current || current === first || !this.dlg.contains(current)) {
+                e.preventDefault();
+                last.focus();
+              }
+            } else if (!current || current === last || !this.dlg.contains(current)) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
         } else if (
           e.key === 'Enter' &&
           this.type === POPUP_TYPE.INPUT &&

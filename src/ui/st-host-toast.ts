@@ -3,6 +3,7 @@
  * Renders non-blocking auto-dismissing toasts in the host document and exposes
  * `info`, `success`, `warning`, `error`, `clear`, `remove`, and `options`.
  */
+import { sanitizeHostHtml } from './html-sanitizer';
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error';
 
@@ -29,11 +30,38 @@ export interface HostToastr {
 const CONTAINER_ID = 'tavern-host-toast-container';
 
 const LEVEL_COLORS: Record<ToastLevel, { bg: string; border: string }> = {
-  info: { bg: 'rgba(30, 58, 95, 0.94)', border: '#4c8dff' },
-  success: { bg: 'rgba(22, 68, 45, 0.94)', border: '#3cc47c' },
-  warning: { bg: 'rgba(85, 62, 18, 0.95)', border: '#e5a93c' },
-  error: { bg: 'rgba(90, 26, 32, 0.95)', border: '#f0626c' },
+  info: { bg: 'var(--ink-surface-2, #27241f)', border: 'var(--ink-accent, #b8a383)' },
+  success: { bg: 'rgba(28, 56, 40, 0.96)', border: '#6ea884' },
+  warning: { bg: 'rgba(66, 52, 24, 0.96)', border: '#cfa35e' },
+  error: { bg: 'rgba(68, 28, 26, 0.96)', border: 'var(--ink-danger, #a8554e)' },
 };
+
+interface ToastTimers {
+  autoTimer?: ReturnType<typeof setTimeout>;
+  fadeTimer?: ReturnType<typeof setTimeout>;
+  dismissed?: boolean;
+}
+
+const activeToastTimers = new WeakMap<HTMLElement, ToastTimers>();
+const trackedToasts = new Set<HTMLElement>();
+
+function cancelToastTimers(el: HTMLElement | null | undefined): void {
+  if (!el) return;
+  const entry = activeToastTimers.get(el);
+  if (entry) {
+    if (entry.autoTimer !== undefined) {
+      clearTimeout(entry.autoTimer);
+      entry.autoTimer = undefined;
+    }
+    if (entry.fadeTimer !== undefined) {
+      clearTimeout(entry.fadeTimer);
+      entry.fadeTimer = undefined;
+    }
+    entry.dismissed = true;
+    activeToastTimers.delete(el);
+  }
+  trackedToasts.delete(el);
+}
 
 function ensureToastContainer(): HTMLElement | null {
   if (typeof document === 'undefined') return null;
@@ -78,7 +106,7 @@ export function showHostToast(
     `background:${palette.bg}`,
     `border:1px solid ${palette.border}`,
     'border-left-width:4px',
-    'color:#f4f4f8',
+    'color:var(--ink-text-bright, #dfd7c8)',
     'padding:8px 12px',
     'border-radius:6px',
     'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
@@ -100,25 +128,40 @@ export function showHostToast(
   const msgEl = document.createElement('div');
   const msgStr = message == null ? '' : String(message);
   if (merged.escapeHtml === false && /<[a-z]/i.test(msgStr)) {
-    msgEl.innerHTML = msgStr;
+    msgEl.innerHTML = sanitizeHostHtml(msgStr, container.ownerDocument);
   } else {
     msgEl.textContent = msgStr;
   }
   toast.appendChild(msgEl);
 
+  const timers: ToastTimers = {};
+  activeToastTimers.set(toast, timers);
+  trackedToasts.add(toast);
+
   const dismiss = () => {
+    if (timers.dismissed) return;
+    timers.dismissed = true;
+    if (timers.autoTimer !== undefined) {
+      clearTimeout(timers.autoTimer);
+      timers.autoTimer = undefined;
+    }
     toast.style.opacity = '0';
-    setTimeout(() => toast.remove(), 180);
+    timers.fadeTimer = setTimeout(() => {
+      cancelToastTimers(toast);
+      toast.remove();
+    }, 180);
   };
   toast.onclick = dismiss;
 
   container.appendChild(toast);
   // Keep stack tidy
   while (container.childElementCount > 6) {
-    container.firstElementChild?.remove();
+    const oldest = container.firstElementChild as HTMLElement | null;
+    cancelToastTimers(oldest);
+    oldest?.remove();
   }
   if (timeOut > 0) {
-    setTimeout(dismiss, timeOut);
+    timers.autoTimer = setTimeout(dismiss, timeOut);
   }
   return toast;
 }
@@ -134,12 +177,22 @@ export function createHostToastr(): HostToastr {
   };
   const clear = (toastEl?: HTMLElement | null) => {
     if (toastEl && typeof toastEl.remove === 'function') {
+      cancelToastTimers(toastEl);
       toastEl.remove();
       return;
     }
+    for (const el of Array.from(trackedToasts)) {
+      cancelToastTimers(el);
+    }
     if (typeof document === 'undefined') return;
     const container = document.getElementById(CONTAINER_ID);
-    if (container) container.innerHTML = '';
+    if (container) {
+      while (container.firstElementChild) {
+        const child = container.firstElementChild as HTMLElement;
+        cancelToastTimers(child);
+        child.remove();
+      }
+    }
   };
   return {
     options,

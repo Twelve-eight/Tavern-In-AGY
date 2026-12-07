@@ -153,25 +153,31 @@ export class TavernStorage {
   // --- Global Regex Scripts ---
   getGlobalRegexScripts(): RegexScript[] {
     const scripts = this.readJsonCached<RegexScript[]>(this.subPath('global-regex.json'));
-    return Array.isArray(scripts) ? scripts : [];
+    return Array.isArray(scripts) ? [...scripts] : [];
   }
 
   saveGlobalRegexScripts(scripts: RegexScript[]): void {
     const filePath = this.subPath('global-regex.json');
-    writeJsonAtomic(filePath, scripts);
-    this.invalidateCache(filePath);
+    try {
+      writeJsonAtomic(filePath, scripts);
+    } finally {
+      this.invalidateCache(filePath);
+    }
   }
 
   // --- Global TavernHelper Scripts ---
   getGlobalHelperScripts(): TavernHelperScript[] {
     const scripts = this.readJsonCached<TavernHelperScript[]>(this.subPath('global-helper-scripts.json'));
-    return Array.isArray(scripts) ? scripts : [];
+    return Array.isArray(scripts) ? [...scripts] : [];
   }
 
   saveGlobalHelperScripts(scripts: TavernHelperScript[]): void {
     const filePath = this.subPath('global-helper-scripts.json');
-    writeJsonAtomic(filePath, scripts);
-    this.invalidateCache(filePath);
+    try {
+      writeJsonAtomic(filePath, scripts);
+    } finally {
+      this.invalidateCache(filePath);
+    }
   }
 
   // --- Character Cards ---
@@ -185,16 +191,22 @@ export class TavernStorage {
 
   saveCard(card: CharacterCard): CharacterCard {
     const p = this.subPath('cards', `${safeId(card.id)}.json`);
-    writeJsonAtomic(p, card);
-    this.invalidateCache(p);
+    try {
+      writeJsonAtomic(p, card);
+    } finally {
+      this.invalidateCache(p);
+    }
     return card;
   }
 
   deleteCard(id: string): boolean {
     const p = this.subPath('cards', `${safeId(id)}.json`);
     if (!fs.existsSync(p)) return false;
-    fs.unlinkSync(p);
-    this.invalidateCache(p);
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
     const cfg = this.getConfig();
     if (cfg.activeCardId === id) {
       this.saveConfig({ activeCardId: null });
@@ -213,16 +225,22 @@ export class TavernStorage {
 
   savePreset(preset: Preset): Preset {
     const p = this.subPath('presets', `${safeId(preset.id)}.json`);
-    writeJsonAtomic(p, preset);
-    this.invalidateCache(p);
+    try {
+      writeJsonAtomic(p, preset);
+    } finally {
+      this.invalidateCache(p);
+    }
     return preset;
   }
 
   deletePreset(id: string): boolean {
     const p = this.subPath('presets', `${safeId(id)}.json`);
     if (!fs.existsSync(p)) return false;
-    fs.unlinkSync(p);
-    this.invalidateCache(p);
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
     const cfg = this.getConfig();
     if (cfg.activePresetId === id) {
       this.saveConfig({ activePresetId: null });
@@ -241,16 +259,22 @@ export class TavernStorage {
 
   saveLorebook(book: Lorebook): Lorebook {
     const p = this.subPath('lorebooks', `${safeId(book.id)}.json`);
-    writeJsonAtomic(p, book);
-    this.invalidateCache(p);
+    try {
+      writeJsonAtomic(p, book);
+    } finally {
+      this.invalidateCache(p);
+    }
     return book;
   }
 
   deleteLorebook(id: string): boolean {
     const p = this.subPath('lorebooks', `${safeId(id)}.json`);
     if (!fs.existsSync(p)) return false;
-    fs.unlinkSync(p);
-    this.invalidateCache(p);
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
     const cfg = this.getConfig();
     if (cfg.activeLorebookIds.includes(id)) {
       this.saveConfig({
