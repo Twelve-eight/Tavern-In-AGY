@@ -1,11 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
-import { escapeHtmlText, sanitizeHostHtml, sanitizeHostHtmlFallback } from '../src/ui/html-sanitizer.js';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  escapeHtmlText,
+  sanitizeHostHtml,
+  sanitizeHostHtmlFallback,
+  sanitizeHostHtmlToFragment,
+  sanitizeStyleValue,
+} from '../src/ui/html-sanitizer.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
-import { callGenericPopup, isCrossRealmNode, Popup, POPUP_RESULT, POPUP_TYPE } from '../src/ui/st-popup.js';
+import { callGenericPopup, closeAllPopups, isCrossRealmNode, Popup, POPUP_RESULT, POPUP_TYPE } from '../src/ui/st-popup.js';
 import { createHostToastr } from '../src/ui/st-host-toast.js';
-import { isManagedIframeSource } from '../src/ui/App.js';
-import { DEFAULT_TAVERN_PRESET } from '../src/core/tavern-helper-compat.js';
+import { AppView, isManagedIframeSource } from '../src/ui/App.js';
+import { DEFAULT_TAVERN_PRESET, toTavernPreset } from '../src/core/tavern-helper-compat.js';
+import type { Preset } from '../src/core/types.js';
 
 function extractShimCode(html: string): string {
   const matches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
@@ -803,12 +814,13 @@ describe('TavernHelper UI / Sandbox Shim / Popup / Security Regressions (Track F
     expect(globalPresetHits).toBe(1);
     expect(scopedPresetHits).toBe(1);
 
-    // 4. m8: tavernPresetToOaiSettings maps names_behavior & substituteRegex; PresetManager filters 'in_use' consistently
+    // 4. m8 & m2: tavernPresetToOaiSettings maps names_behavior & substituteRegex; PresetManager filters 'in_use' and returns truthy string index
     const gSt = gVm.sandboxWindow.SillyTavern as { getContext: () => { getPresetManager: () => Record<string, (...a: unknown[]) => unknown> } };
     const mgr = gSt.getContext().getPresetManager();
     expect(mgr.getAllPresets()).toEqual(['PresetA', 'PresetB']);
-    expect(mgr.findPreset('PresetA')).toBe(0);
-    expect(mgr.findPreset('PresetB')).toBe(1);
+    expect(mgr.findPreset('PresetA')).toBe('0');
+    expect(Boolean(mgr.findPreset('PresetA'))).toBe(true);
+    expect(mgr.findPreset('PresetB')).toBe('1');
     expect(mgr.getSelectedPreset()).toBe(1);
     const oaiA = mgr.getCompletionPresetByName('PresetA') as {
       names_behavior: number;
@@ -966,5 +978,954 @@ describe('TavernHelper UI / Sandbox Shim / Popup / Security Regressions (Track F
     expect(vi.getTimerCount()).toBe(1); // autoTimer cleared, only 180ms fadeTimer remains
     toastr.clear();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // Absorbed from tavern-helper-preset-compat.test.ts (UI / Popup / sandbox-shim coverage)
+  const samplePreset: Preset = {
+    id: 'test-preset-1',
+    name: 'Test Preset',
+    prompts: [
+      {
+        identifier: 'main',
+        name: 'Main Prompt',
+        role: 'system',
+        content: 'You are a narrator.',
+        enabled: true,
+        marker: false,
+        injectionPosition: 0,
+        injectionDepth: 4,
+        injectionOrder: 100,
+        isSectionHeader: false,
+      },
+      {
+        identifier: 'chatHistory',
+        name: 'Chat History',
+        role: 'system',
+        content: '',
+        enabled: true,
+        marker: true,
+        injectionPosition: 0,
+        injectionDepth: 4,
+        injectionOrder: 100,
+        isSectionHeader: false,
+      },
+      {
+        identifier: 'custom_module',
+        name: 'Style Module',
+        role: 'user',
+        content: 'Write vividly.',
+        enabled: false,
+        marker: false,
+        injectionPosition: 1,
+        injectionDepth: 2,
+        injectionOrder: 50,
+        isSectionHeader: false,
+        extra: { category: 'style', locked: true },
+      },
+      {
+        identifier: 'archived_prompt',
+        name: 'Archived Library Prompt',
+        role: 'system',
+        content: 'Dormant template',
+        enabled: false,
+        marker: false,
+        injectionPosition: 0,
+        injectionDepth: 4,
+        injectionOrder: 100,
+        isSectionHeader: false,
+        unused: true,
+      },
+    ],
+    regexScripts: [
+      {
+        id: 'rx-1',
+        scriptName: 'Hide Thinking',
+        findRegex: '/<think>[\\s\\S]*?<\\/think>/g',
+        replaceString: '',
+        disabled: false,
+        placement: [2, 6],
+        trimStrings: ['foo'],
+        markdownOnly: true,
+        promptOnly: false,
+        runOnEdit: true,
+        minDepth: 0,
+        maxDepth: 5,
+        substituteRegex: 1,
+      },
+    ],
+    extensions: {
+      my_panel_config: { theme: 'neon', collapsed: false },
+      tavern_helper: { variables: { presetVersion: '2.0' } },
+    },
+    tavernHelperScripts: [
+      {
+        id: 'helper-1',
+        name: 'Panel Script',
+        content: 'console.log("hi");',
+        enabled: true,
+        button: { enabled: false, buttons: [] },
+        info: '',
+      },
+    ],
+    samplingMeta: { temperature: 0.85, top_p: 0.9 },
+    importedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  it('handles cross-realm DOM nodes and Popup helpers safely', async () => {
+    const fakeIframeDiv = { nodeType: 1, nodeName: 'DIV', cloneNode: () => ({}) };
+    expect(isCrossRealmNode(fakeIframeDiv)).toBe(true);
+    expect(isCrossRealmNode({ nodeType: 1, nodeName: 'DIV' })).toBe(false);
+    expect(isCrossRealmNode({ foo: 'bar' })).toBe(false);
+    expect(POPUP_RESULT.CUSTOM1).toBe(1001);
+    expect(POPUP_RESULT.CUSTOM9).toBe(1009);
+    expect(typeof Popup.show.confirm).toBe('function');
+    expect(typeof Popup.show.input).toBe('function');
+    expect(typeof Popup.show.text).toBe('function');
+    expect(typeof Popup.show.display).toBe('function');
+    expect(Popup.util.isPopupOpen()).toBe(false);
+    const inputRes = await Popup.show.input('Title', 'Body', 'defaultVal');
+    expect(inputRes).toBe('defaultVal');
+    const confirmRes = await new Popup('msg', POPUP_TYPE.CONFIRM).show();
+    expect(confirmRes).toBe(POPUP_RESULT.AFFIRMATIVE);
+  });
+
+  it('exposes faithful TavernHelper preset, regex, PresetManager, toastr, event isolation, and sync APIs in sandbox-shim', async () => {
+    const tp = toTavernPreset(samplePreset);
+    const otherPreset = structuredClone(DEFAULT_TAVERN_PRESET);
+    otherPreset.prompts.push({
+      id: 'other_prompt',
+      name: 'Other Module',
+      enabled: false,
+      role: 'system',
+      position: { type: 'relative' },
+      content: 'From Other Preset',
+    });
+
+    const html = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-test',
+      cardId: 'card-1',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: {},
+      helperRuntime: true,
+      presetNames: ['Test Preset', 'Other Preset'],
+      activePresetName: 'Test Preset',
+      activePresetData: tp as unknown as Record<string, unknown>,
+      globalRegexes: [
+        {
+          id: 'g-1',
+          script_name: 'Global Depth Rule',
+          enabled: true,
+          find_regex: '/secret/g',
+          replace_string: 'REDACTED',
+          trim_strings: [],
+          source: { user_input: false, ai_output: true, slash_command: false, world_info: false, reasoning: false },
+          destination: { display: true, prompt: false },
+          run_on_edit: false,
+          min_depth: 5,
+          max_depth: 10,
+        },
+      ],
+      presetRegexes: (tp.extensions.regex_scripts ?? []) as unknown as Record<string, unknown>[],
+      charRegexes: [],
+      regexScripts: [
+        {
+          findRegex: '/secret/g',
+          replaceString: 'REDACTED',
+          disabled: false,
+          placement: [2],
+          markdownOnly: true,
+          promptOnly: false,
+          minDepth: 5,
+          maxDepth: 10,
+        },
+      ],
+    });
+
+    const shimCode = extractShimCode(html);
+    const posted: Array<Record<string, unknown>> = [];
+    const allListeners: Array<(evt: { source: unknown; data: Record<string, unknown> }) => void> = [];
+    const parentObj: Record<string, unknown> = {
+      postMessage(msg: Record<string, unknown>) {
+        posted.push(msg);
+        if (msg.type === 'tavern:presetGet') {
+          queueMicrotask(() => {
+            const found = msg.name === 'Other Preset';
+            for (const fn of allListeners) {
+              fn({
+                source: parentObj,
+                data: {
+                  type: 'tavern:presetGetResponse',
+                  requestId: msg.requestId,
+                  name: msg.name,
+                  found,
+                  preset: found ? structuredClone(otherPreset) : null,
+                },
+              });
+            }
+          });
+        } else if (msg.type === 'tavern:regexGet') {
+          queueMicrotask(() => {
+            const found = msg.scope === 'character' && msg.targetName === 'OtherChar';
+            for (const fn of allListeners) {
+              fn({
+                source: parentObj,
+                data: {
+                  type: 'tavern:regexGetResponse',
+                  requestId: msg.requestId,
+                  found,
+                  regexes: found
+                    ? [
+                        {
+                          id: 'other-rx',
+                          script_name: 'Other Char Regex',
+                          enabled: true,
+                          find_regex: '/foo/g',
+                          replace_string: 'bar',
+                          trim_strings: [],
+                          source: { user_input: false, ai_output: true, slash_command: false, world_info: false, reasoning: false },
+                          destination: { display: true, prompt: false },
+                          run_on_edit: false,
+                          min_depth: null,
+                          max_depth: null,
+                        },
+                      ]
+                    : [],
+                },
+              });
+            }
+          });
+        } else if (
+          msg.type === 'tavern:presetReplace' ||
+          msg.type === 'tavern:regexReplace' ||
+          msg.type === 'tavern:presetLoad' ||
+          msg.type === 'tavern:presetRename' ||
+          msg.type === 'tavern:presetDelete'
+        ) {
+          queueMicrotask(() => {
+            for (const fn of allListeners) {
+              fn({
+                source: parentObj,
+                data: {
+                  type: 'tavern:presetMutationResult',
+                  requestId: msg.requestId,
+                  ok: true,
+                  preset: msg.preset ?? null,
+                  regexes: msg.regexes ?? null,
+                },
+              });
+            }
+          });
+        }
+      },
+    };
+
+    const { sandboxWindow, listeners } = createSandboxVm(shimCode, parentObj);
+    allListeners.push(...listeners);
+
+    const th = sandboxWindow.TavernHelper as Record<string, (...args: unknown[]) => unknown>;
+    const st = sandboxWindow.SillyTavern as { getContext: () => Record<string, unknown> };
+    const toastr = sandboxWindow.toastr as {
+      options: Record<string, unknown>;
+      info: (msg: string, title?: string) => unknown;
+      clear: () => void;
+    };
+
+    expect(th.getPresetNames()).toEqual(['in_use', 'Test Preset', 'Other Preset']);
+    expect(th.getLoadedPresetName()).toBe('Test Preset');
+    expect(parentObj.TavernHelper).toBe(th);
+    expect((th as unknown as { default_preset: { prompts: unknown[] } }).default_preset.prompts.length).toBeGreaterThanOrEqual(12);
+
+    expect(() => th.getPreset('Other Preset')).toThrow(/not yet cached/i);
+    const updatedOther = (await th.updatePresetWith('Other Preset', (cur: { prompts: Array<{ id: string; enabled: boolean }> }) => {
+      const target = cur.prompts.find((x) => x.id === 'other_prompt');
+      if (target) target.enabled = true;
+      return cur;
+    })) as { prompts: Array<{ id: string; enabled: boolean }> };
+    expect(updatedOther.prompts.find((x) => x.id === 'other_prompt')?.enabled).toBe(true);
+    expect(updatedOther.prompts.length).toBeGreaterThanOrEqual(13);
+
+    const otherCharRx = (await th.updateTavernRegexesWith(
+      (list: Array<{ script_name: string; enabled: boolean }>) => list.map((r) => ({ ...r, enabled: false })),
+      { type: 'character', name: 'OtherChar' },
+    )) as Array<{ script_name: string; enabled: boolean }>;
+    expect(otherCharRx).toHaveLength(1);
+    expect(otherCharRx[0].script_name).toBe('Other Char Regex');
+    expect(otherCharRx[0].enabled).toBe(false);
+
+    await th.replaceTavernRegexes(
+      [
+        {
+          id: 'g-new',
+          script_name: 'NoScopeField',
+          enabled: true,
+          find_regex: '/hello/g',
+          replace_string: 'world',
+          trim_strings: [],
+          source: { user_input: false, ai_output: true, slash_command: false, world_info: false, reasoning: false },
+          destination: { display: true, prompt: false },
+          run_on_edit: false,
+          min_depth: null,
+          max_depth: null,
+        },
+      ],
+      { scope: 'global' },
+    );
+    expect((th.getTavernRegexes({ type: 'global' }) as Array<{ script_name: string }>)[0].script_name).toBe('NoScopeField');
+    expect(th.formatAsTavernRegexedString('hello {{user}}', 'ai_output', 'display')).toBe('world {{user}}');
+
+    const stCtx = st.getContext();
+    expect(stCtx.mainApi).toBe('openai');
+    expect(typeof stCtx.saveSettingsDebounced).toBe('function');
+    expect(typeof stCtx.substituteParams).toBe('function');
+    const mgr = (stCtx.getPresetManager as (api: string) => Record<string, (...a: unknown[]) => unknown>)('openai');
+    expect(mgr.getAllPresets()).toEqual(['Test Preset', 'Other Preset']);
+    expect(mgr.findPreset('Test Preset')).toBe('0');
+    expect(mgr.findPreset('Other Preset')).toBe('1');
+    expect(mgr.getSelectedPreset()).toBe(0);
+    expect(mgr.getCompletionPresetByName('NonExistent')).toBeUndefined();
+    expect(mgr.readPresetExtensionField({ path: 'my_panel_config.theme' })).toBe('neon');
+
+    const cbA = (sandboxWindow.__tavernScriptCallbacks as (o: string, id: string) => Record<string, (...a: unknown[]) => unknown>)('A', 'script-a');
+    const cbB = (sandboxWindow.__tavernScriptCallbacks as (o: string, id: string) => Record<string, (...a: unknown[]) => unknown>)('B', 'script-b');
+    let hitsA = 0;
+    let hitsB = 0;
+    cbA.eventOn('CUSTOM_PING', () => { hitsA++; });
+    cbB.eventOn('CUSTOM_PING', () => { hitsB++; });
+    cbA.eventClearAll();
+    await th.eventEmit('CUSTOM_PING');
+    expect(hitsA).toBe(0);
+    expect(hitsB).toBe(1);
+
+    toastr.options.timeOut = 2000;
+    toastr.info('Saved!', 'Preset');
+    expect(posted.some((m) => m.type === 'tavern:toast' && m.level === 'info' && m.title === 'Preset' && m.text === 'Saved!')).toBe(true);
+
+    const btns = th.replaceScriptButtons('script-a', [{ name: 'Open', visible: true }]) as Array<{ name: string }>;
+    expect(btns).toEqual([{ name: 'Open', visible: true }]);
+    const allBtns = th.getAllEnabledScriptButtons() as Record<string, Array<{ button_id: string; button_name: string }>>;
+    expect(allBtns['script-a']).toEqual([{ button_id: 'script_button::script-a::Open', button_name: 'Open' }]);
+    th.replaceScriptInfo('info-v2', 'script-a');
+    expect(th.getScriptInfo('script-a')).toBe('info-v2');
+  });
+
+  it('parentProxy preserves constructor, static properties, rootjQuery singleton, cardSync/presetSync, and pagehide cleanup', async () => {
+    const tp = toTavernPreset(samplePreset);
+    const html = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-proxy-test',
+      cardId: 'card-a',
+      charName: 'CharA',
+      userName: 'UserA',
+      statData: {},
+      helperRuntime: true,
+      allowHostDomMount: true,
+      presetNames: ['Test Preset'],
+      activePresetName: 'Test Preset',
+      activePresetData: tp as unknown as Record<string, unknown>,
+      globalRegexes: [],
+      presetRegexes: [],
+      charRegexes: [],
+    });
+    const shimCode = extractShimCode(html);
+
+    const posted: Array<Record<string, unknown>> = [];
+    const rootJQuerySingleton = { isRootSingleton: true };
+    const parentJQueryFn = Object.assign(
+      function (sel: unknown) {
+        if (typeof sel === 'function') return rootJQuerySingleton;
+        return {
+          jquery: '3.7.1',
+          each(cb: (this: unknown) => void) {
+            cb.call({ nodeType: 1, setAttribute() {} });
+            return this;
+          },
+        };
+      },
+      { fn: { jquery: '3.7.1', append() { return this; }, ready(fn: () => void) { fn(); return this; } } },
+    );
+    class FakePopup {
+      static show = { confirm: () => 'confirmed' };
+      static util = { isPopupOpen: () => false };
+      arg: unknown;
+      constructor(arg: unknown) { this.arg = arg; }
+    }
+    const parentObj: Record<string, unknown> = {
+      $: parentJQueryFn,
+      jQuery: parentJQueryFn,
+      Popup: FakePopup,
+      document: {
+        createElement: () => ({ nodeType: 1, setAttribute() {} }),
+        createElementNS: () => ({ nodeType: 1, setAttribute() {} }),
+        querySelectorAll: () => [],
+      },
+      postMessage(msg: Record<string, unknown>) {
+        posted.push(msg);
+      },
+    };
+    const { sandboxWindow, listeners, pagehideListeners } = createSandboxVm(shimCode, parentObj);
+
+    expect(sandboxWindow.parent).not.toBe(parentObj);
+    const th = sandboxWindow.TavernHelper as Record<string, (...args: unknown[]) => unknown>;
+    let buttonClicked = 0;
+    th.eventOn('script_button::s1::Go', () => { buttonClicked++; });
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:scriptButtonClick', scriptId: 's1', buttonName: 'Go' } });
+    }
+    expect(buttonClicked).toBe(1);
+
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:prepareGeneration', requestId: 'prep-1', userText: 'hi', emitHostEvents: false } });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(posted.some((m) => m.type === 'tavern:prepareGenerationResult' && m.requestId === 'prep-1')).toBe(true);
+
+    const proxiedParent = sandboxWindow.parent as { Popup: typeof FakePopup };
+    expect(proxiedParent.Popup.show.confirm()).toBe('confirmed');
+    expect(new proxiedParent.Popup('ok').arg).toBe('ok');
+
+    const jq = sandboxWindow.$ as (sel: unknown) => unknown;
+    const origProto = Object.getPrototypeOf(rootJQuerySingleton);
+    jq(() => {});
+    expect(Object.getPrototypeOf(rootJQuerySingleton)).toBe(origProto);
+
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:cardSync', cardId: 'card-b', charName: 'CharB', charData: { name: 'CharB' } } });
+    }
+    expect(th.getCurrentCharacterName()).toBe('CharB');
+
+    for (const fn of listeners) {
+      fn({ source: parentObj, data: { type: 'tavern:presetSync', activePresetName: '', activePresetData: null } });
+    }
+    expect(() => th.getPreset('in_use')).toThrow(/No active preset loaded/);
+
+    expect(parentObj.TavernHelper).toBe(th);
+    for (const fn of pagehideListeners) fn();
+    expect(parentObj.TavernHelper).toBeUndefined();
+  });
+
+  // =========================================================================
+  // R2 Adversarial Regressions (B1, B2, M1, M2, M3, m1-m6)
+  // =========================================================================
+
+  it('R2-B1: App.tsx has zero React Hook calls after early return and AppView renders cleanly without Error #310', () => {
+    const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/App.tsx'), 'utf8');
+    const earlyReturnIdx = appSource.indexOf('if (!data || data.panelPreview)');
+    expect(earlyReturnIdx).toBeGreaterThan(0);
+
+    // Positive control: hooks exist BEFORE the early return
+    const beforeEarlyReturn = appSource.slice(0, earlyReturnIdx);
+    const hookRe = /\buse(?:State|Effect|LayoutEffect|Memo|Callback|Ref|Reducer|Context|ImperativeHandle|SyncExternalStore|Transition|DeferredValue|Id)\s*\(/g;
+    expect(beforeEarlyReturn.match(hookRe)?.length ?? 0).toBeGreaterThan(20);
+
+    // Negative assertion: ZERO React Hook calls anywhere after the early return
+    const afterEarlyReturn = appSource.slice(earlyReturnIdx);
+    expect(afterEarlyReturn.match(hookRe)).toBeNull();
+
+    // Verify MutationObserver hook tracks full bootstrap readiness (data && !data.panelPreview)
+    expect(beforeEarlyReturn).toContain('const hasFullBootstrap = Boolean(data && !data.panelPreview);');
+    expect(beforeEarlyReturn).toContain('[allowHostDomHelperMount, hasFullBootstrap]');
+
+    // Dynamic SSR render of AppView confirms Hook sequence does not throw on initial null bootstrap
+    const html = renderToStaticMarkup(React.createElement(AppView));
+    expect(html).toContain('TavernInAGY');
+  });
+
+  it('R2-B2: html-sanitizer blocks slash/quote/CSS/mXSS bypasses, prevents entity amplification, and builds safe DocumentFragments', () => {
+    // 1. Slash attribute separator bypass
+    const slashImg = sanitizeHostHtmlFallback('<img/onerror=alert(1) src=x>');
+    expect(slashImg).not.toMatch(/onerror/i);
+    expect(slashImg).toContain('<img src="x">');
+
+    // 2. Foreign-namespace <svg/onload=...> stripped completely
+    expect(sanitizeHostHtmlFallback('<svg/onload=alert(1)>')).toBe('');
+    expect(sanitizeHostHtmlFallback('<svg/onload=alert(1)><script>alert(2)</script></svg><b>ok</b>')).toBe('<b>ok</b>');
+
+    // 3. Unquoted attribute containing stray quote
+    const quoteImg = sanitizeHostHtmlFallback(`<img src=x title=a'b onerror=alert(1)>`);
+    expect(quoteImg).not.toMatch(/onerror/i);
+    expect(quoteImg).toContain('src="x"');
+    expect(quoteImg).toContain('title="a&#39;b"');
+
+    // 4. CSS comment + backslash hex escape + position:fixed bypasses
+    const cssComment = sanitizeHostHtmlFallback('<div style="background:url(/*a*/data:image/svg+xml;base64,PHN2Zz4=)">x</div>');
+    expect(cssComment).not.toMatch(/url\(/i);
+    expect(cssComment).not.toMatch(/style=/i);
+    expect(cssComment).toBe('<div>x</div>');
+
+    const cssHex = sanitizeHostHtmlFallback('<div style="background:\\65xpression(alert(1))">x</div>');
+    expect(cssHex).not.toMatch(/expression/i);
+    expect(cssHex).not.toMatch(/style=/i);
+    expect(cssHex).toBe('<div>x</div>');
+
+    expect(sanitizeStyleValue('position: fixed; inset: 0; color: #fff')).toBe('inset: 0; color: #fff');
+    expect(sanitizeStyleValue('background: url(https://evil.example/track.png)')).toBe('');
+
+    // 5. Entity preservation (ZERO 8x/16x amplification)
+    expect(sanitizeHostHtmlFallback('<img title="--&gt;">')).toBe('<img title="--&gt;">');
+    expect(sanitizeHostHtmlFallback('<a href="https://example.com/?a=1&amp;b=2">ok</a>')).toBe(
+      '<a href="https://example.com/?a=1&amp;b=2">ok</a>',
+    );
+
+    // 6. <math> / <noembed> mXSS vectors stripped
+    const mxssMath = '<math><mtext><table><mglyph><noembed><!--</noembed><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;">';
+    const cleanedMath = sanitizeHostHtmlFallback(mxssMath);
+    expect(cleanedMath).not.toMatch(/<math\b/i);
+    expect(cleanedMath).not.toMatch(/<noembed\b/i);
+    expect(cleanedMath).not.toMatch(/onerror\s*=/i);
+
+    const mxssNoembed = '<noembed><!--</noembed><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;">';
+    const cleanedNoembed = sanitizeHostHtmlFallback(mxssNoembed);
+    expect(cleanedNoembed).not.toMatch(/<noembed\b/i);
+    expect(cleanedNoembed).toBe('<img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;">');
+
+    // 7. DOM-mode sanitizeHostHtmlToFragment builds fresh allowlisted HTML-namespace nodes directly
+    interface MiniNode {
+      nodeType: number;
+      nodeValue?: string;
+      tagName?: string;
+      namespaceURI?: string;
+      attributes?: Array<{ name: string; value: string }>;
+      childNodes: MiniNode[];
+      appendChild: (child: MiniNode) => MiniNode;
+      setAttribute?: (k: string, v: string) => void;
+    }
+    const makeMiniNode = (
+      nodeType: number,
+      tagName?: string,
+      namespaceURI = 'http://www.w3.org/1999/xhtml',
+      attrs: Array<{ name: string; value: string }> = [],
+      nodeValue?: string,
+    ): MiniNode => {
+      const node: MiniNode = {
+        nodeType,
+        tagName: tagName?.toUpperCase(),
+        namespaceURI,
+        attributes: attrs,
+        nodeValue,
+        childNodes: [],
+        appendChild(child: MiniNode) {
+          node.childNodes.push(child);
+          return child;
+        },
+        setAttribute(k: string, v: string) {
+          node.attributes!.push({ name: k, value: v });
+        },
+      };
+      return node;
+    };
+
+    const fakeDoc = {
+      createDocumentFragment: () => makeMiniNode(11),
+      createTextNode: (text: string) => makeMiniNode(3, undefined, undefined, [], text),
+      createElement(tag: string) {
+        if (tag === 'template') {
+          const content = makeMiniNode(11);
+          // Populate template content with a mix of foreign-namespace <svg>, <noembed>, dangerous attrs, and safe <b>
+          const svgEl = makeMiniNode(1, 'svg', 'http://www.w3.org/2000/svg', [{ name: 'onload', value: 'alert(1)' }]);
+          svgEl.appendChild(makeMiniNode(1, 'script', 'http://www.w3.org/2000/svg', [], undefined));
+          const noembedEl = makeMiniNode(1, 'noembed');
+          noembedEl.appendChild(makeMiniNode(3, undefined, undefined, [], '<!--'));
+          const safeDiv = makeMiniNode(1, 'div', 'http://www.w3.org/1999/xhtml', [
+            { name: 'onclick', value: 'evil()' },
+            { name: 'style', value: 'color: red; background: \\65xpression(1); position: fixed' },
+            { name: 'data-ok', value: 'yes' },
+          ]);
+          safeDiv.appendChild(makeMiniNode(3, undefined, undefined, [], 'SafeText'));
+          const styledSpan = makeMiniNode(1, 'span', 'http://www.w3.org/1999/xhtml', [
+            { name: 'style', value: 'position: fixed; color: red; font-weight: bold' },
+          ]);
+          styledSpan.appendChild(makeMiniNode(3, undefined, undefined, [], 'Styled'));
+          content.appendChild(svgEl);
+          content.appendChild(noembedEl);
+          content.appendChild(makeMiniNode(8, undefined, undefined, [], 'comment'));
+          content.appendChild(safeDiv);
+          content.appendChild(styledSpan);
+          return {
+            content,
+            set innerHTML(_v: string) {},
+          };
+        }
+        return makeMiniNode(1, tag);
+      },
+    } as unknown as Document;
+
+    const frag = sanitizeHostHtmlToFragment('ignored-by-mock', fakeDoc) as unknown as MiniNode;
+    expect(frag.childNodes).toHaveLength(2);
+    const rebuiltDiv = frag.childNodes[0];
+    expect(rebuiltDiv.tagName).toBe('DIV');
+    // Attack style containing decoded expression() is fail-closed dropped entirely
+    expect(rebuiltDiv.attributes).toEqual([{ name: 'data-ok', value: 'yes' }]);
+    expect(rebuiltDiv.childNodes[0].nodeValue).toBe('SafeText');
+    const rebuiltSpan = frag.childNodes[1];
+    expect(rebuiltSpan.tagName).toBe('SPAN');
+    // Benign style strips position:fixed while retaining safe visual CSS
+    expect(rebuiltSpan.attributes).toEqual([{ name: 'style', value: 'color: red; font-weight: bold' }]);
+
+    // 8. Popup.show.text sanitizes only ONCE (no 16x entity amplification)
+    const doc = createMockDocument();
+    (globalThis as { document?: unknown }).document = doc;
+    const p = Popup.show.text('Hdr', '<img title="--&gt;">');
+    const popupContent = doc.querySelector('.popup-content')!;
+    expect(popupContent.innerHTML).toBe('<h3>Hdr</h3><div><img title="--&gt;"></div>');
+    doc.querySelector('.popup-button-ok')!.click();
+    return p;
+  });
+
+  it('R2-M1: dual-runtime $(window.parent).on(...) teardown preserves surviving global runtime listeners & jQuery expando', () => {
+    const globalHtml = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-global-m1',
+      scopeMode: 'global',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: {},
+      helperRuntime: true,
+      allowHostDomMount: true,
+    });
+    const scopedHtml = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-scoped-m1',
+      scopeMode: 'scoped',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: {},
+      helperRuntime: true,
+      allowHostDomMount: true,
+    });
+
+    // Simulate real jQuery 3.7.1 shared expando + single native eventHandle per (target, eventType)
+    const EXPANDO = 'jQuery37100001';
+    const dataCache = new Map<number, { events: Record<string, Array<{ ns: string; fn: () => void }>>; handle?: () => void }>();
+    let nextCacheId = 1;
+    const nativeListeners = new Map<object, Map<string, Set<() => void>>>();
+
+    const addNative = (target: object, type: string, fn: () => void) => {
+      let byType = nativeListeners.get(target);
+      if (!byType) { byType = new Map(); nativeListeners.set(target, byType); }
+      let set = byType.get(type);
+      if (!set) { set = new Set(); byType.set(type, set); }
+      set.add(fn);
+    };
+    const removeNative = (target: object, type: string, fn: () => void) => {
+      nativeListeners.get(target)?.get(type)?.delete(fn);
+    };
+    const triggerNative = (target: object, type: string) => {
+      for (const fn of Array.from(nativeListeners.get(target)?.get(type) ?? [])) fn();
+    };
+
+    const makeRealLikeJQuery = () => {
+      const jq = function (sel: unknown) {
+        const elems = Array.isArray(sel) ? sel : [sel];
+        const obj: Record<string, unknown> = {
+          jquery: '3.7.1',
+          length: elems.length,
+        };
+        elems.forEach((el, i) => { obj[i] = el; });
+        Object.setPrototypeOf(obj, jq.fn);
+        return obj;
+      };
+      jq.expando = EXPANDO;
+      jq.fn = {
+        jquery: '3.7.1',
+        on(this: Record<number, Record<string, unknown>> & { length: number }, events: string, handler: () => void) {
+          const [type, ...nsParts] = events.split('.');
+          const ns = nsParts.join('.');
+          for (let i = 0; i < this.length; i += 1) {
+            const elem = this[i];
+            let id = elem[EXPANDO] as number | undefined;
+            if (!id) {
+              id = nextCacheId++;
+              elem[EXPANDO] = id;
+            }
+            let entry = dataCache.get(id);
+            if (!entry) {
+              entry = { events: {} };
+              dataCache.set(id, entry);
+            }
+            if (!entry.events[type]) {
+              entry.events[type] = [];
+              const sharedHandle = () => {
+                for (const h of [...entry!.events[type]]) h.fn();
+              };
+              entry.handle = sharedHandle;
+              (elem.addEventListener as (t: string, f: () => void) => void)(type, sharedHandle);
+            }
+            entry.events[type].push({ ns, fn: handler });
+          }
+          return this;
+        },
+        off(this: Record<number, Record<string, unknown>> & { length: number }, events: string) {
+          const ns = events.startsWith('.') ? events.slice(1) : events.split('.').slice(1).join('.');
+          for (let i = 0; i < this.length; i += 1) {
+            const elem = this[i];
+            const id = elem[EXPANDO] as number | undefined;
+            if (!id) continue;
+            const entry = dataCache.get(id);
+            if (!entry) continue;
+            for (const type of Object.keys(entry.events)) {
+              entry.events[type] = entry.events[type].filter((h) => h.ns !== ns);
+            }
+          }
+          return this;
+        },
+      };
+      return jq;
+    };
+
+    const parentJQuery = makeRealLikeJQuery();
+    const parentDoc: Record<string, unknown> = {
+      createElement: () => ({ nodeType: 1, setAttribute() {} }),
+      createElementNS: () => ({ nodeType: 1, setAttribute() {} }),
+      querySelectorAll: () => [],
+      addEventListener(type: string, fn: () => void) { addNative(parentDoc, type, fn); },
+      removeEventListener(type: string, fn: () => void) { removeNative(parentDoc, type, fn); },
+    };
+    const parentObj: Record<string, unknown> = {
+      $: parentJQuery,
+      jQuery: parentJQuery,
+      document: parentDoc,
+      postMessage() {},
+      addEventListener(type: string, fn: () => void) { addNative(parentObj, type, fn); },
+      removeEventListener(type: string, fn: () => void) { removeNative(parentObj, type, fn); },
+    };
+
+    const sVm = createSandboxVm(extractShimCode(scopedHtml), parentObj);
+    const gVm = createSandboxVm(extractShimCode(globalHtml), parentObj);
+
+    let scopedResizeHits = 0;
+    let globalResizeHits = 0;
+    let scopedDocHits = 0;
+    let globalDocHits = 0;
+
+    // Scoped binds FIRST (so it triggers initial expando & native listener creation), then global binds SECOND
+    const sJq = sVm.sandboxWindow.$ as (sel: unknown) => { on: (ev: string, fn: () => void) => void };
+    const gJq = gVm.sandboxWindow.$ as (sel: unknown) => { on: (ev: string, fn: () => void) => void };
+    sJq(sVm.sandboxWindow.parent).on('resize', () => { scopedResizeHits += 1; });
+    gJq(gVm.sandboxWindow.parent).on('resize', () => { globalResizeHits += 1; });
+    sJq((sVm.sandboxWindow.parent as { document: unknown }).document).on('keydown', () => { scopedDocHits += 1; });
+    gJq((gVm.sandboxWindow.parent as { document: unknown }).document).on('keydown', () => { globalDocHits += 1; });
+
+    // Unload scoped runtime
+    for (const fn of sVm.pagehideListeners) fn();
+
+    // Global runtime's expando and native listeners MUST survive completely intact
+    expect(parentObj[EXPANDO]).toBeDefined();
+    expect(parentDoc[EXPANDO]).toBeDefined();
+    expect(nativeListeners.get(parentObj)?.get('resize')?.size).toBe(1);
+    expect(nativeListeners.get(parentDoc)?.get('keydown')?.size).toBe(1);
+
+    triggerNative(parentObj, 'resize');
+    triggerNative(parentDoc, 'keydown');
+    expect(scopedResizeHits).toBe(0);
+    expect(globalResizeHits).toBe(1);
+    expect(scopedDocHits).toBe(0);
+    expect(globalDocHits).toBe(1);
+  });
+
+  it('R2-M2: parentDocumentProxy forwards set/has/defineProperty/deleteProperty to target so WebIDL setters pass brand check', () => {
+    const html = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-m2',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: {},
+      helperRuntime: true,
+      allowHostDomMount: true,
+    });
+    const shimCode = extractShimCode(html);
+
+    let docTitle = 'init';
+    const parentDoc: Record<string, unknown> = {
+      createElement: () => ({ nodeType: 1, setAttribute() {} }),
+      createElementNS: () => ({ nodeType: 1, setAttribute() {} }),
+      querySelectorAll: () => [],
+    };
+    Object.defineProperty(parentDoc, 'title', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (this !== parentDoc) throw new TypeError('Illegal getter invocation');
+        return docTitle;
+      },
+      set(val: string) {
+        if (this !== parentDoc) throw new TypeError('Illegal setter invocation');
+        docTitle = String(val);
+      },
+    });
+    const parentObj: Record<string, unknown> = {
+      $: Object.assign(() => ({ jquery: '3.7.1' }), { fn: { jquery: '3.7.1' } }),
+      document: parentDoc,
+      postMessage() {},
+    };
+
+    const { sandboxWindow } = createSandboxVm(shimCode, parentObj);
+    const proxiedDoc = (sandboxWindow.parent as { document: Record<string, unknown> }).document;
+
+    expect('title' in proxiedDoc).toBe(true);
+    expect(proxiedDoc.title).toBe('init');
+    expect(() => { proxiedDoc.title = 'updated-title'; }).not.toThrow();
+    expect(docTitle).toBe('updated-title');
+    expect(proxiedDoc.title).toBe('updated-title');
+
+    Object.defineProperty(proxiedDoc, 'customFlag', { value: 42, configurable: true, writable: true });
+    expect(parentDoc.customFlag).toBe(42);
+    delete proxiedDoc.customFlag;
+    expect('customFlag' in parentDoc).toBe(false);
+  });
+
+  it('R2-M3: allowHostDomMount: false prevents initializeGlobal from polluting HOST_PARENT while working locally', async () => {
+    const html = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-m3',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: {},
+      helperRuntime: true,
+      allowHostDomMount: false,
+    });
+    const shimCode = extractShimCode(html);
+    const parentObj: Record<string, unknown> = {
+      document: {},
+      postMessage() {},
+    };
+
+    const { sandboxWindow } = createSandboxVm(shimCode, parentObj);
+    const initGlobal = sandboxWindow.initializeGlobal as (name: string, val: unknown) => void;
+    const waitGlobal = sandboxWindow.waitGlobalInitialized as (name: string) => Promise<unknown>;
+
+    const pending = waitGlobal('privateHelper');
+    initGlobal('privateHelper', { version: 2 });
+    await expect(pending).resolves.toEqual({ version: 2 });
+    expect(sandboxWindow.privateHelper).toEqual({ version: 2 });
+    expect(parentObj.privateHelper).toBeUndefined();
+    expect(parentObj.__TAVERN_SHARED_GLOBALS__).toBeUndefined();
+    expect(parentObj.__TAVERN_PENDING_GLOBALS__).toBeUndefined();
+  });
+
+  it('R2-m1 & m2: deletePreset/renamePreset keep LAST_CONFIRMED_PRESET_NAME synced and PresetManager.selectPreset accepts string index "0"', async () => {
+    const presetA = structuredClone(DEFAULT_TAVERN_PRESET) as unknown as Record<string, unknown>;
+    const html = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-m1m2',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: {},
+      helperRuntime: true,
+      allowHostDomMount: false,
+      presetNames: ['PresetA', 'PresetB'],
+      activePresetName: 'PresetA',
+      activePresetData: presetA,
+    });
+    const shimCode = extractShimCode(html);
+    const allListeners: Array<(evt: { source: unknown; data: Record<string, unknown> }) => void> = [];
+    const loadedNames: string[] = [];
+    const parentObj: Record<string, unknown> = {
+      postMessage(msg: Record<string, unknown>) {
+        if (msg.type === 'tavern:presetLoad') {
+          loadedNames.push(String(msg.name));
+          queueMicrotask(() => {
+            for (const fn of allListeners) {
+              fn({ source: parentObj, data: { type: 'tavern:presetMutationResult', requestId: msg.requestId, ok: true } });
+              fn({ source: parentObj, data: { type: 'tavern:presetSync', activePresetName: String(msg.name), activePresetData: presetA } });
+            }
+          });
+        } else if (
+          msg.type === 'tavern:presetDelete' ||
+          msg.type === 'tavern:presetReplace' ||
+          msg.type === 'tavern:presetRename'
+        ) {
+          queueMicrotask(() => {
+            for (const fn of allListeners) {
+              fn({ source: parentObj, data: { type: 'tavern:presetMutationResult', requestId: msg.requestId, ok: true, preset: msg.preset ?? presetA } });
+            }
+          });
+        }
+      },
+    };
+    const { sandboxWindow, listeners } = createSandboxVm(shimCode, parentObj);
+    allListeners.push(...listeners);
+    const th = sandboxWindow.TavernHelper as Record<string, (...a: unknown[]) => unknown>;
+    const st = sandboxWindow.SillyTavern as { getContext: () => { getPresetManager: () => Record<string, (...a: unknown[]) => unknown> } };
+
+    let presetChangedHits = 0;
+    th.eventOn('preset_changed', () => { presetChangedHits += 1; });
+
+    // m1-a: delete active preset -> recreate with same name -> load must emit PRESET_CHANGED
+    await th.deletePreset('PresetA');
+    await th.createPreset('PresetA', presetA);
+    th.loadPreset('PresetA');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(presetChangedHits).toBe(1);
+
+    // m1-b: rename active preset -> host presetSync with new name must NOT spuriously emit PRESET_CHANGED
+    await th.renamePreset('PresetA', 'PresetA_Renamed');
+    for (const fn of allListeners) {
+      fn({ source: parentObj, data: { type: 'tavern:presetSync', presetNames: ['PresetB', 'PresetA_Renamed'], activePresetName: 'PresetA_Renamed', activePresetData: presetA } });
+    }
+    expect(presetChangedHits).toBe(1);
+
+    // m2: findPreset returns truthy "0" and selectPreset("0") resolves first preset
+    const mgr = st.getContext().getPresetManager();
+    const firstVal = mgr.findPreset('PresetB');
+    expect(firstVal).toBe('0');
+    expect(Boolean(firstVal)).toBe(true);
+    expect(mgr.selectPreset(firstVal)).toBe(true);
+    expect(loadedNames.at(-1)).toBe('PresetB');
+  });
+
+  it('R2-m3: st-popup aligns input cancel/custom-button values, onClosing veto reset, focus timer cancellation, string classes, and closeAllPopups', async () => {
+    vi.useFakeTimers();
+    const doc = createMockDocument();
+    (globalThis as { document?: unknown }).document = doc;
+    (globalThis as { HTMLInputElement?: unknown }).HTMLInputElement = doc.MockElement;
+    (globalThis as { HTMLTextAreaElement?: unknown }).HTMLTextAreaElement = class extends doc.MockElement {};
+
+    const opener = doc.createElement('button');
+    doc.body.appendChild(opener);
+    opener.focus();
+
+    // 1. POPUP_TYPE.INPUT cancel resolves Popup.show() to false (while Popup.show.input returns null)
+    const rawInputPopup = new Popup('Enter name', POPUP_TYPE.INPUT, 'Alice');
+    const rawCancelPromise = rawInputPopup.show();
+    doc.querySelector('.popup-button-cancel')!.click();
+    expect(await rawCancelPromise).toBe(false);
+    // Focus timer was cancelled before firing — advancing timers must NOT steal focus from opener
+    vi.runAllTimers();
+    expect(doc.activeElement).toBe(opener);
+
+    // 2. POPUP_TYPE.INPUT custom button (result >= 1) preserves typed input & string classes split by whitespace
+    const customInputPopup = new Popup('Prompt', POPUP_TYPE.INPUT, 'typed-value', {
+      customButtons: [{ text: 'Save Draft', classes: 'redWarningBG extraCls', result: POPUP_RESULT.CUSTOM1 }],
+    });
+    const customInputPromise = customInputPopup.show();
+    const customBtn = doc.querySelector('.popup-button-custom')!;
+    expect(customBtn.className.split(/\s+/)).toContain('redWarningBG');
+    expect(customBtn.className.split(/\s+/)).toContain('extraCls');
+    expect(customBtn.className).not.toContain('r e d');
+    customBtn.click();
+    expect(await customInputPromise).toBe('typed-value');
+
+    // 3. onClosing returning false resets popup.result and popup.value to undefined
+    let allowClose = false;
+    const vetoPopup = new Popup('Confirm?', POPUP_TYPE.CONFIRM, '', {
+      onClosing: () => allowClose,
+    });
+    const vetoPromise = vetoPopup.show();
+    await vetoPopup.completeAffirmative();
+    expect(vetoPopup.result).toBeUndefined();
+    expect(vetoPopup.value).toBeUndefined();
+    expect(Popup.util.isPopupOpen()).toBe(true);
+
+    // Non-input popup moves focus inside dialog when 0ms focus timer runs
+    vi.runAllTimers();
+    expect(vetoPopup.dlg!.contains(doc.activeElement)).toBe(true);
+
+    allowClose = true;
+    await vetoPopup.completeAffirmative();
+    expect(await vetoPromise).toBe(POPUP_RESULT.AFFIRMATIVE);
+    expect(doc.activeElement).toBe(opener);
+
+    // 4. closeAllPopups closes open popups cleanly (m5 support)
+    const danglingPopup = new Popup('Open', POPUP_TYPE.TEXT);
+    const danglingPromise = danglingPopup.show();
+    expect(Popup.util.isPopupOpen()).toBe(true);
+    closeAllPopups();
+    expect(await danglingPromise).toBeNull();
+    expect(Popup.util.isPopupOpen()).toBe(false);
   });
 });

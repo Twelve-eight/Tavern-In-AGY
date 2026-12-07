@@ -11,7 +11,7 @@ import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES, type FunctionToolDefinition } from './st-context';
-import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './st-popup';
+import { callGenericPopup, closeAllPopups, Popup, POPUP_RESULT, POPUP_TYPE } from './st-popup';
 import { createHostToastr, type HostToastrOptions, type ToastLevel } from './st-host-toast';
 import { isHelperScriptImportJson } from '../core/tavern-helper-compat';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
@@ -414,6 +414,8 @@ export function AppView() {
       return registered;
     },
     unregisterFunctionTool: (name: string) => {
+      const owner = toolOwnersRef.current.get(name);
+      if (owner && owner !== partition) return;
       toolOwnersRef.current.delete(name);
       toolRegistry.unregisterFunctionTool(name);
     },
@@ -1487,9 +1489,30 @@ export function AppView() {
           },
           findPreset: (name: string) => {
             const idx = (data?.presets ?? []).findIndex((p) => p.name === name);
-            return idx >= 0 ? idx : undefined;
+            return idx >= 0 ? String(idx) : undefined;
           },
-          selectPreset: (name: string) => { void handleLoadPreset(name); return true; },
+          selectPreset: (nameOrIdx: string | number) => {
+            const list = data?.presets ?? [];
+            if (typeof nameOrIdx === 'number') {
+              const target = list[nameOrIdx];
+              if (!target) return false;
+              void handleLoadPreset(target.name);
+              return true;
+            }
+            const trimmed = String(nameOrIdx ?? '').trim();
+            if (list.some((p) => p.name === trimmed)) {
+              void handleLoadPreset(trimmed);
+              return true;
+            }
+            if (/^\d+$/.test(trimmed)) {
+              const target = list[Number(trimmed)];
+              if (!target) return false;
+              void handleLoadPreset(target.name);
+              return true;
+            }
+            void handleLoadPreset(trimmed);
+            return true;
+          },
         },
       ToolManager: toolRegistry.ToolManager,
       registerFunctionTool: scopedTools.registerFunctionTool,
@@ -1577,6 +1600,21 @@ export function AppView() {
       window.fetch = originalFetch;
     };
   }, [handleApiProxy, handleExportFile, allowHostDomHelperMount]);
+  const prevAllowHostDomRef = useRef(allowHostDomHelperMount);
+  useEffect(() => {
+    const wasEnabled = prevAllowHostDomRef.current;
+    prevAllowHostDomRef.current = allowHostDomHelperMount;
+    if (wasEnabled && !allowHostDomHelperMount) {
+      closeAllPopups();
+      const hostRec = window as unknown as Record<string, unknown>;
+      delete hostRec.__tavernRuntimeStack;
+      delete hostRec.__tavernParentWriteOwners;
+      delete hostRec.__TAVERN_SHARED_GLOBALS__;
+      delete hostRec.__TAVERN_PENDING_GLOBALS__;
+      delete hostRec.__tavernPresetManager;
+      delete hostRec.TavernHelper;
+    }
+  }, [allowHostDomHelperMount]);
 
   const globalHelperSig = useMemo(() => JSON.stringify(data?.globalHelperScripts), [data?.globalHelperScripts]);
   const scopedHelperSig = useMemo(() => {
@@ -1615,7 +1653,10 @@ export function AppView() {
       });
       return next;
     });
-  }, [scopedHelperSig, data?.config.userName]);
+  }, [scopedHelperSig]);
+  useEffect(() => {
+    setButtonOverrides(new Map());
+  }, [data?.config.userName]);
   useEffect(() => {
     const validGlobalIds = new Set(
       (data?.globalHelperScripts ?? []).filter((s) => s.enabled && s.id).map((s) => s.id as string),
@@ -1661,26 +1702,35 @@ export function AppView() {
     const app = appRef.current;
     if (!app) return;
 
-    const expectedMeta = new Map<string, { charLength: number; contentHash?: string }>();
-    for (const summary of [
-      ...(data?.globalHelperScripts ?? []),
-      ...(activePreset?.helperScripts ?? []),
-      ...(activeCard?.helperScripts ?? []),
-    ]) {
+    const scriptCacheKey = (source: string | undefined, id: string) => `${source || 'card'}:${id}`;
+    const expectedMeta = new Map<string, { id: string; charLength: number; contentHash?: string }>();
+    const idCounts = new Map<string, number>();
+    const scopedSummaries: Array<{ source: 'global' | 'preset' | 'card'; summary: HelperScriptSummary }> = [
+      ...(data?.globalHelperScripts ?? []).map((summary) => ({ source: 'global' as const, summary })),
+      ...(activePreset?.helperScripts ?? []).map((summary) => ({ source: 'preset' as const, summary })),
+      ...(activeCard?.helperScripts ?? []).map((summary) => ({ source: 'card' as const, summary })),
+    ];
+    for (const { source, summary } of scopedSummaries) {
       if (summary.id) {
-        expectedMeta.set(summary.id, { charLength: summary.charLength, contentHash: summary.contentHash });
+        expectedMeta.set(scriptCacheKey(source, summary.id), {
+          id: summary.id,
+          charLength: summary.charLength,
+          contentHash: summary.contentHash,
+        });
+        idCounts.set(summary.id, (idCounts.get(summary.id) ?? 0) + 1);
       }
     }
     const skipScriptHashes: Record<string, string> = {};
-    for (const [id, entry] of scriptContentCacheRef.current.entries()) {
-      const expected = expectedMeta.get(id);
+    for (const [cacheKey, entry] of scriptContentCacheRef.current.entries()) {
+      const expected = expectedMeta.get(cacheKey);
       if (
         expected &&
+        idCounts.get(expected.id) === 1 &&
         expected.charLength === entry.charLength &&
         expected.contentHash &&
         expected.contentHash === entry.contentHash
       ) {
-        skipScriptHashes[id] = entry.contentHash;
+        skipScriptHashes[expected.id] = entry.contentHash;
       }
     }
 
@@ -1694,9 +1744,10 @@ export function AppView() {
       if (!sc) return;
       let cacheMissed = false;
       const hydratedScripts = (sc.helperScripts ?? []).map((script) => {
-        const meta = script.id ? expectedMeta.get(script.id) : undefined;
-        if (script.omittedContent && script.id) {
-          const cached = scriptContentCacheRef.current.get(script.id);
+        const cacheKey = script.id ? scriptCacheKey(script.source, script.id) : '';
+        const meta = cacheKey ? expectedMeta.get(cacheKey) : undefined;
+        if (script.omittedContent && cacheKey) {
+          const cached = scriptContentCacheRef.current.get(cacheKey);
           const hashMatches = !script.contentHash || !cached?.contentHash || script.contentHash === cached.contentHash;
           if (cached && hashMatches) {
             return { ...script, content: cached.content, contentHash: cached.contentHash, omittedContent: false };
@@ -1704,9 +1755,9 @@ export function AppView() {
           cacheMissed = true;
           return script;
         }
-        if (script.id && typeof script.content === 'string') {
+        if (cacheKey && typeof script.content === 'string') {
           const contentHash = script.contentHash ?? meta?.contentHash;
-          scriptContentCacheRef.current.set(script.id, {
+          scriptContentCacheRef.current.set(cacheKey, {
             content: script.content,
             charLength: script.content.length,
             contentHash,
@@ -2511,6 +2562,53 @@ export function AppView() {
     return groups;
   }, [activePreset, presetSearch]);
 
+  const hasFullBootstrap = Boolean(data && !data.panelPreview);
+
+  useEffect(() => {
+    if (!allowHostDomHelperMount) {
+      setShowExtMenu(false);
+      setExtMenuHasChildren(false);
+      return;
+    }
+    if (!hasFullBootstrap) return;
+    const el = extMenuRef.current;
+    if (!el) return;
+    const syncExtMenuState = () => {
+      setExtMenuHasChildren(el.childElementCount > 0);
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const visible = window.getComputedStyle(el).display !== 'none';
+        setShowExtMenu((prev) => (prev === visible ? prev : visible));
+      }
+    };
+    syncExtMenuState();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(syncExtMenuState);
+    observer.observe(el, { childList: true, attributes: true, attributeFilter: ['style', 'class'] });
+    return () => observer.disconnect();
+  }, [allowHostDomHelperMount, hasFullBootstrap]);
+
+  useEffect(() => {
+    if (!showExtMenu || !allowHostDomHelperMount || !hasFullBootstrap) return;
+    const onPointerDown = (e: Event) => {
+      const target = e.target as Node | null;
+      if (extMenuWrapRef.current && target && extMenuWrapRef.current.contains(target)) return;
+      if (extMenuRef.current) extMenuRef.current.style.display = 'none';
+      setShowExtMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (extMenuRef.current) extMenuRef.current.style.display = 'none';
+        setShowExtMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [showExtMenu, allowHostDomHelperMount, hasFullBootstrap]);
+
   if (!data || data.panelPreview) {
     return (
       <div className="app-shell">
@@ -2609,44 +2707,6 @@ export function AppView() {
     '--prose-line-height': String(proseLineHeight),
     '--reading-max-width': maxReadingWidth > 0 ? `${maxReadingWidth}px` : '100%',
   } as React.CSSProperties;
-
-  useEffect(() => {
-    if (!allowHostDomHelperMount) {
-      setShowExtMenu(false);
-      setExtMenuHasChildren(false);
-      return;
-    }
-    const el = extMenuRef.current;
-    if (!el) return;
-    const syncChildren = () => setExtMenuHasChildren(el.childElementCount > 0);
-    syncChildren();
-    if (typeof MutationObserver === 'undefined') return;
-    const observer = new MutationObserver(syncChildren);
-    observer.observe(el, { childList: true });
-    return () => observer.disconnect();
-  }, [allowHostDomHelperMount]);
-
-  useEffect(() => {
-    if (!showExtMenu || !allowHostDomHelperMount) return;
-    const onPointerDown = (e: Event) => {
-      const target = e.target as Node | null;
-      if (extMenuWrapRef.current && target && extMenuWrapRef.current.contains(target)) return;
-      if (extMenuRef.current) extMenuRef.current.style.display = 'none';
-      setShowExtMenu(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (extMenuRef.current) extMenuRef.current.style.display = 'none';
-        setShowExtMenu(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [showExtMenu, allowHostDomHelperMount]);
 
   const hasEnabledHelperScripts = Boolean(
     globalFrontend?.helperScripts?.some((s) => s.enabled) ||
@@ -4461,7 +4521,7 @@ export function AppView() {
                 <span>
                   允许助手脚本挂载宿主界面（弹窗 / 悬浮窗 / 扩展菜单）
                   <span className="muted" style={{ display: 'block', marginTop: 2 }}>
-                    安全边界：仅在信任当前角色卡/预设/全局脚本时开启。关闭时仍完整保留预设、正则、世界书与变量等沙箱能力，但不向宿主窗口注入全局 jQuery/弹窗/扩展菜单。
+                    宿主界面兼容与全局命名空间挂载开关：默认关闭以保持界面整洁、避免宿主 DOM/全局污染（仍完整保留预设、正则、世界书与变量等沙箱能力）；同源助手脚本仍须仅在信任所导入的角色卡/预设/脚本时使用。
                   </span>
                 </span>
               </label>

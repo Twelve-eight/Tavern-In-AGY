@@ -141,6 +141,35 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
 }
 
+export function parseRegexPlacement(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  for (const item of raw) {
+    if (typeof item === 'number') {
+      if (Number.isInteger(item)) out.push(item);
+    } else if (typeof item === 'string' && item.trim() !== '') {
+      const n = Number(item);
+      if (Number.isInteger(n)) out.push(n);
+    }
+  }
+  return out;
+}
+
+const SYNTHETIC_HELPER_ID_RE = /^script-\d+(?:#\d+)?$/;
+
+function findUniqueHelperByName(
+  list: readonly TavernHelperScript[],
+  name: string,
+): TavernHelperScript | undefined {
+  if (!name) return undefined;
+  const matches = list.filter((s) => Boolean(s.content) && s.name === name);
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1 && new Set(matches.map((m) => m.content)).size === 1) {
+    return matches[0];
+  }
+  return undefined;
+}
+
 export function fromTavernRegex(
   raw: Partial<TavernRegex> & Record<string, unknown>,
   fallback?: RegexScript,
@@ -148,7 +177,7 @@ export function fromTavernRegex(
   const obj = isPlainRecord(raw) ? raw : {};
   // Also tolerate native SillyTavern RegexScriptData shape (scriptName / findRegex)
   if ('findRegex' in obj || ('scriptName' in obj && !('script_name' in obj))) {
-    const placement = Array.isArray(obj.placement) ? obj.placement.map(Number) : fallback?.placement ?? [];
+    const placement = Array.isArray(obj.placement) ? parseRegexPlacement(obj.placement) : fallback?.placement ?? [];
     const preserveLegacyWildcard =
       placement.length === 0 &&
       Boolean(fallback && !fallback.strictPlacement && fallback.placement.length === 0);
@@ -156,9 +185,11 @@ export function fromTavernRegex(
       placement.length === 0
         ? (preserveLegacyWildcard ? undefined : true)
         : undefined;
+    const rawNativeName = obj.scriptName !== undefined && obj.scriptName !== null ? String(obj.scriptName) : '';
+    const nativeScriptName = rawNativeName || fallback?.scriptName || 'Unnamed Regex';
     return {
       id: typeof obj.id === 'string' ? obj.id : fallback?.id,
-      scriptName: String(obj.scriptName ?? fallback?.scriptName ?? 'Unnamed Regex'),
+      scriptName: nativeScriptName,
       findRegex: String(obj.findRegex ?? fallback?.findRegex ?? ''),
       replaceString: String(obj.replaceString ?? fallback?.replaceString ?? ''),
       disabled: obj.disabled !== undefined ? Boolean(obj.disabled) : Boolean(fallback?.disabled),
@@ -202,7 +233,8 @@ export function fromTavernRegex(
   const rawId = typeof obj.id === 'string' && obj.id ? obj.id : undefined;
   const isSyntheticSlotId = Boolean(rawId && fallback && !fallback.id && /^regex-\d+$/.test(rawId));
   const id = isSyntheticSlotId ? undefined : (rawId ?? fallback?.id);
-  const scriptName = String(obj.script_name ?? fallback?.scriptName ?? (id ? `未命名-${id}` : 'Unnamed Regex'));
+  const rawScriptName = obj.script_name !== undefined && obj.script_name !== null ? String(obj.script_name) : '';
+  const scriptName = rawScriptName || fallback?.scriptName || (id ? `未命名-${id}` : 'Unnamed Regex');
   const trimStrings = Array.isArray(obj.trim_strings)
     ? (obj.trim_strings.length === 0 && fallback && fallback.trimStrings === undefined
         ? undefined
@@ -245,7 +277,29 @@ export function convertTavernRegexList(
   rawList.forEach((item, idx) => {
     if (!isPlainRecord(item)) return;
     const id = typeof item.id === 'string' && item.id ? item.id : undefined;
-    const fallback = id ? (byId.get(id) ?? bySlot.get(id)) : bySlot.get(`regex-${idx}`);
+    let fallback: RegexScript | undefined;
+    if (id) {
+      fallback = byId.get(id) ?? bySlot.get(id);
+    } else {
+      const slotCandidate = bySlot.get(`regex-${idx}`);
+      if (slotCandidate) {
+        const rawFind =
+          typeof item.find_regex === 'string'
+            ? item.find_regex
+            : typeof item.findRegex === 'string'
+              ? item.findRegex
+              : undefined;
+        const rawName =
+          typeof item.script_name === 'string'
+            ? item.script_name
+            : typeof item.scriptName === 'string'
+              ? item.scriptName
+              : undefined;
+        if (rawFind === slotCandidate.findRegex && rawName === slotCandidate.scriptName) {
+          fallback = slotCandidate;
+        }
+      }
+    }
     out.push(fromTavernRegex(item as Partial<TavernRegex> & Record<string, unknown>, fallback));
   });
   return out;
@@ -516,8 +570,9 @@ export function fromTavernPreset(
 
     if (rawPromptOrder && rawPromptOrder.length > 0) {
       const targetOrder =
-        rawPromptOrder.find((po) => po.character_id === 100001 && Array.isArray(po.order)) ??
-        [...rawPromptOrder].reverse().find((po) => Array.isArray(po.order));
+        rawPromptOrder.find((po) => po.character_id === 100001 && Array.isArray(po.order) && po.order.length > 0) ??
+        [...rawPromptOrder].reverse().find((po) => Array.isArray(po.order) && po.order.length > 0) ??
+        rawPromptOrder[rawPromptOrder.length - 1];
       const orderEntries = Array.isArray(targetOrder?.order)
         ? targetOrder.order.filter(isPlainRecord)
         : [];
@@ -595,58 +650,84 @@ export function fromTavernPreset(
       regexScripts = convertTavernRegexList(ext.regex_scripts, base?.regexScripts ?? []);
     }
     for (const [k, v] of Object.entries(ext)) {
-      if (k === 'regex_scripts') continue;
-      if (k === 'tavern_helper' && v && typeof v === 'object' && !Array.isArray(v)) {
-        const thObj = v as Record<string, unknown>;
-        if (thObj.variables && typeof thObj.variables === 'object' && !Array.isArray(thObj.variables)) {
-          const vars = { ...(thObj.variables as Record<string, unknown>) };
-          if (Object.keys(vars).length > 0) {
-            nextExtensions.tavern_helper = { variables: vars };
-          }
-        } else if (base?.extensions?.tavern_helper) {
-          nextExtensions.tavern_helper = base.extensions.tavern_helper;
-        }
-        // Preserve helper scripts across toggles, clears, edits, and clones:
-        // empty array explicitly clears; non-empty stubs (`content: ''`) backfill content from base then fallbackHelperScripts.
-        if (Array.isArray(thObj.scripts)) {
-          if (thObj.scripts.length === 0) {
-            tavernHelperScripts = [];
-          } else {
-            try {
-              const parsed = parseHelperScriptImportJson(
-                thObj.scripts,
-                opts?.name ?? base?.name ?? 'Preset Script',
-                { allowEmptyContent: true },
-              );
-              const baseById = new Map<string, TavernHelperScript>();
-              const baseByName = new Map<string, TavernHelperScript>();
-              for (const bs of base?.tavernHelperScripts ?? []) {
-                if (bs.id && bs.content) baseById.set(bs.id, bs);
-                if (bs.name && bs.content && !baseByName.has(bs.name)) baseByName.set(bs.name, bs);
-              }
-              const fallbackById = new Map<string, TavernHelperScript>();
-              const fallbackByName = new Map<string, TavernHelperScript>();
-              for (const fs of opts?.fallbackHelperScripts ?? []) {
-                if (fs.id && fs.content && !fallbackById.has(fs.id)) fallbackById.set(fs.id, fs);
-                if (fs.name && fs.content && !fallbackByName.has(fs.name)) fallbackByName.set(fs.name, fs);
-              }
-              tavernHelperScripts = parsed.map((sc) => {
-                if (sc.content) return sc;
-                const matched =
-                  (sc.id ? baseById.get(sc.id) : undefined) ??
-                  baseByName.get(sc.name) ??
-                  (sc.id ? fallbackById.get(sc.id) : undefined) ??
-                  fallbackByName.get(sc.name);
-                return matched ? { ...sc, content: matched.content } : sc;
-              });
-            } catch {
-              // ignore completely invalid script entries
-            }
-          }
-        }
-        continue;
-      }
+      if (k === 'regex_scripts' || k === 'tavern_helper' || k === 'TavernHelper') continue;
       nextExtensions[k] = v;
+    }
+
+    const rawTh = ext.tavern_helper ?? ext.TavernHelper;
+    if (rawTh !== undefined) {
+      let rawVars: Record<string, unknown> | undefined;
+      let rawScripts: unknown[] | undefined;
+      if (Array.isArray(rawTh)) {
+        const varsTuple = rawTh.find(
+          (entry) => Array.isArray(entry) && entry[0] === 'variables' && isPlainRecord(entry[1]),
+        ) as [string, Record<string, unknown>] | undefined;
+        if (varsTuple) rawVars = varsTuple[1];
+        const scriptsTuple = rawTh.find(
+          (entry) => Array.isArray(entry) && entry[0] === 'scripts' && Array.isArray(entry[1]),
+        ) as [string, unknown[]] | undefined;
+        if (scriptsTuple) rawScripts = scriptsTuple[1];
+      } else if (isPlainRecord(rawTh)) {
+        if (isPlainRecord(rawTh.variables)) {
+          rawVars = rawTh.variables;
+        }
+        if (Array.isArray(rawTh.scripts)) {
+          rawScripts = rawTh.scripts;
+        }
+      }
+
+      if (rawVars !== undefined) {
+        const vars = { ...rawVars };
+        if (Object.keys(vars).length > 0) {
+          nextExtensions.tavern_helper = { variables: vars };
+        }
+      } else if (base?.extensions?.tavern_helper) {
+        nextExtensions.tavern_helper = base.extensions.tavern_helper;
+      }
+
+      // Preserve helper scripts across toggles, clears, edits, and clones:
+      // empty array explicitly clears; non-empty stubs (`content: ''`) backfill content from base then fallbackHelperScripts.
+      if (rawScripts !== undefined) {
+        if (rawScripts.length === 0) {
+          tavernHelperScripts = [];
+        } else {
+          try {
+            const parsed = parseHelperScriptImportJson(
+              rawScripts,
+              opts?.name ?? base?.name ?? 'Preset Script',
+              { allowEmptyContent: true, preserveMissingId: true },
+            );
+            const baseScripts = (base?.tavernHelperScripts ?? []).filter((s) => Boolean(s.content));
+            const fallbackScripts = (opts?.fallbackHelperScripts ?? []).filter((s) => Boolean(s.content));
+            tavernHelperScripts = parsed.map((sc) => {
+              if (sc.content) return sc;
+              const isExplicitNonSyntheticId = Boolean(sc.id && !SYNTHETIC_HELPER_ID_RE.test(sc.id));
+              const matched =
+                // 1. Exact (id && name) pair: base first, then fallbackHelperScripts
+                (sc.id && sc.name
+                  ? baseScripts.find((bs) => bs.id === sc.id && bs.name === sc.name) ??
+                    fallbackScripts.find((fs) => fs.id === sc.id && fs.name === sc.name)
+                  : undefined) ??
+                // 2. Non-synthetic explicit id: base first, then fallbackHelperScripts
+                (isExplicitNonSyntheticId
+                  ? baseScripts.find((bs) => bs.id === sc.id) ??
+                    fallbackScripts.find((fs) => fs.id === sc.id)
+                  : undefined) ??
+                // 3. Unique name: base first, then fallbackHelperScripts
+                findUniqueHelperByName(baseScripts, sc.name) ??
+                findUniqueHelperByName(fallbackScripts, sc.name);
+              if (!matched) return sc;
+              const nextScript: TavernHelperScript = { ...sc, content: matched.content };
+              if (nextScript.id === undefined && matched.id !== undefined) {
+                nextScript.id = matched.id;
+              }
+              return nextScript;
+            });
+          } catch {
+            // ignore completely invalid script entries
+          }
+        }
+      }
     }
   }
 
@@ -841,7 +922,7 @@ export function isHelperScriptImportJson(raw: unknown): boolean {
 export function parseHelperScriptImportJson(
   raw: unknown,
   fallbackName = 'Unnamed Script',
-  opts?: { allowEmptyContent?: boolean },
+  opts?: { allowEmptyContent?: boolean; preserveMissingId?: boolean },
 ): TavernHelperScript[] {
   const out: TavernHelperScript[] = [];
   let nextIdx = 0;
@@ -885,8 +966,9 @@ export function parseHelperScriptImportJson(
       const dataObj = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
         ? (payload.data as Record<string, unknown>)
         : undefined;
+      const resolvedId = id ?? (opts?.preserveMissingId ? undefined : `global-script-${Date.now()}-${idx}`);
       out.push({
-        id: id ?? `global-script-${Date.now()}-${idx}`,
+        ...(resolvedId !== undefined ? { id: resolvedId } : {}),
         name: String(payload.name ?? fallbackName),
         content,
         enabled: itemEnabled,

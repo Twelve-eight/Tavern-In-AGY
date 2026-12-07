@@ -3,7 +3,7 @@ import type { Preset, PresetPromptItem, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { extractOriginsFromText, extractTavernHelperScripts } from './card-parser.js';
 import { isRegexImportJson } from './regex-parser.js';
-import { isHelperScriptImportJson } from './tavern-helper-compat.js';
+import { isHelperScriptImportJson, parseRegexPlacement } from './tavern-helper-compat.js';
 
 const SAMPLING_KEYS = [
   'temperature',
@@ -191,7 +191,7 @@ export function parsePresetJson(
         findRegex: String(rx.findRegex ?? ''),
         replaceString,
         disabled: Boolean(rx.disabled),
-        placement: Array.isArray(rx.placement) ? rx.placement.map(Number) : [],
+        placement: parseRegexPlacement(rx.placement),
         trimStrings: Array.isArray(rx.trimStrings) ? rx.trimStrings.map(String) : undefined,
         markdownOnly: Boolean(rx.markdownOnly),
         promptOnly: Boolean(rx.promptOnly),

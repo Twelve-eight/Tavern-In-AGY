@@ -3,7 +3,7 @@
  * Renders non-blocking auto-dismissing toasts in the host document and exposes
  * `info`, `success`, `warning`, `error`, `clear`, `remove`, and `options`.
  */
-import { sanitizeHostHtml } from './html-sanitizer';
+import { canUseTemplateDomSanitizer, sanitizeHostHtml, sanitizeHostHtmlToFragment } from './html-sanitizer';
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error';
 
@@ -128,7 +128,12 @@ export function showHostToast(
   const msgEl = document.createElement('div');
   const msgStr = message == null ? '' : String(message);
   if (merged.escapeHtml === false && /<[a-z]/i.test(msgStr)) {
-    msgEl.innerHTML = sanitizeHostHtml(msgStr, container.ownerDocument);
+    const ownerDoc = container.ownerDocument;
+    if (canUseTemplateDomSanitizer(ownerDoc)) {
+      msgEl.appendChild(sanitizeHostHtmlToFragment(msgStr, ownerDoc));
+    } else {
+      msgEl.innerHTML = sanitizeHostHtml(msgStr, ownerDoc);
+    }
   } else {
     msgEl.textContent = msgStr;
   }

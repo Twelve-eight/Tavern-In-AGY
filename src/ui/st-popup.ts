@@ -2,7 +2,7 @@
  * SillyTavern-compatible Popup / callGenericPopup implementation for TavernInAGY.
  * Handles cross-realm DOM nodes / jQuery collections passed from sandbox iframes.
  */
-import { escapeHtmlText, sanitizeHostHtml } from './html-sanitizer';
+import { canUseTemplateDomSanitizer, escapeHtmlText, sanitizeHostHtml, sanitizeHostHtmlToFragment } from './html-sanitizer';
 
 export const POPUP_TYPE = {
   TEXT: 1,
@@ -29,7 +29,7 @@ export const POPUP_RESULT = {
 
 export interface PopupCustomButton {
   text: string;
-  classes?: string[];
+  classes?: string | string[];
   action?: () => void;
   appendAtEnd?: boolean;
   result?: number;
@@ -82,10 +82,20 @@ function safeAppendNode(container: HTMLElement, node: Node): void {
   }
 }
 
+function setSanitizedHtml(container: HTMLElement, html: string): void {
+  const doc = container.ownerDocument;
+  if (canUseTemplateDomSanitizer(doc)) {
+    container.textContent = '';
+    container.appendChild(sanitizeHostHtmlToFragment(html, doc));
+    return;
+  }
+  container.innerHTML = sanitizeHostHtml(html, doc);
+}
+
 function appendContent(container: HTMLElement, content: unknown): void {
   if (content == null) return;
   if (typeof content === 'string') {
-    container.innerHTML = sanitizeHostHtml(content, container.ownerDocument);
+    setSanitizedHtml(container, content);
     return;
   }
   if (isCrossRealmNode(content)) {
@@ -101,13 +111,33 @@ function appendContent(container: HTMLElement, content: unknown): void {
         safeAppendNode(container, node);
       } else if (typeof node === 'string') {
         const span = container.ownerDocument.createElement('span');
-        span.innerHTML = sanitizeHostHtml(node, container.ownerDocument);
+        setSanitizedHtml(span, node);
         container.appendChild(span);
       }
     }
     return;
   }
   container.textContent = String(content);
+}
+
+const activePopups = new Set<Popup>();
+
+export function closeAllPopups(): void {
+  for (const popup of Array.from(activePopups)) {
+    try {
+      void popup.completeCancelled();
+    } catch {
+      // ignore
+    }
+  }
+  activePopups.clear();
+  if (typeof document !== 'undefined') {
+    try {
+      document.querySelectorAll('.st-compat-popup-overlay').forEach((el) => el.remove());
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export class Popup {
@@ -126,6 +156,7 @@ export class Popup {
   private resolver: ((value: unknown) => void) | null = null;
   private openPromise: Promise<unknown> | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private focusTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private closing = false;
 
@@ -138,18 +169,18 @@ export class Popup {
 
   static show = {
     text(header: string, text: string, options: GenericPopupOptions = {}): Promise<unknown> {
-      const safeText = sanitizeHostHtml(text);
-      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${safeText}</div>` : safeText;
+      const rawText = String(text ?? '');
+      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${rawText}</div>` : rawText;
       return callGenericPopup(html, POPUP_TYPE.TEXT, '', options);
     },
     confirm(header: string, text: string, options: GenericPopupOptions = {}): Promise<unknown> {
-      const safeText = sanitizeHostHtml(text);
-      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${safeText}</div>` : safeText;
+      const rawText = String(text ?? '');
+      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${rawText}</div>` : rawText;
       return callGenericPopup(html, POPUP_TYPE.CONFIRM, '', options);
     },
     async input(header: string, text: string, defaultValue = '', options: GenericPopupOptions = {}): Promise<string | null> {
-      const safeText = sanitizeHostHtml(text);
-      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${safeText}</div>` : safeText;
+      const rawText = String(text ?? '');
+      const html = header ? `<h3>${escapeHtmlText(header)}</h3><div>${rawText}</div>` : rawText;
       const res = await callGenericPopup(html, POPUP_TYPE.INPUT, defaultValue, options);
       return typeof res === 'string' ? res : null;
     },
@@ -181,6 +212,7 @@ export class Popup {
 
     const dialog = document.createElement('div');
     dialog.className = 'popup st-compat-popup';
+    dialog.tabIndex = -1;
     const maxW = this.options.wider ? '94vw' : this.options.wide || this.options.large ? '84vw' : '560px';
     const maxH = this.options.large ? '90vh' : '82vh';
     dialog.style.cssText = [
@@ -334,7 +366,12 @@ export class Popup {
     const makeCustomBtnEl = (btn: PopupCustomButton): HTMLButtonElement => {
       const el = document.createElement('button');
       el.type = 'button';
-      el.className = ['menu_button', 'popup-button-custom', ...(btn.classes ?? [])].join(' ');
+      const extraClasses = Array.isArray(btn.classes)
+        ? btn.classes.flatMap((c) => String(c).split(/\s+/)).filter(Boolean)
+        : typeof btn.classes === 'string'
+          ? btn.classes.split(/\s+/).filter(Boolean)
+          : [];
+      el.className = ['menu_button', 'popup-button-custom', ...extraClasses].join(' ');
       el.textContent = btn.text;
       el.style.cssText =
         'padding:6px 12px;border-radius:6px;border:1px solid var(--ink-border-strong,#4a443b);background:transparent;color:var(--ink-text,#ccc3b4);cursor:pointer;font-size:12px;';
@@ -363,7 +400,7 @@ export class Popup {
       cancelBtn.style.cssText =
         'padding:6px 14px;border-radius:6px;border:1px solid var(--ink-border-strong,#4a443b);background:transparent;color:var(--ink-text,#ccc3b4);cursor:pointer;font-size:12px;';
       cancelBtn.onclick = () => {
-        void this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? null : POPUP_RESULT.NEGATIVE);
+        void this.complete(POPUP_RESULT.NEGATIVE);
       };
       footer.appendChild(cancelBtn);
     }
@@ -409,7 +446,13 @@ export class Popup {
     if (value !== undefined) {
       this.value = value;
     } else if (this.type === POPUP_TYPE.INPUT) {
-      this.value = result === POPUP_RESULT.AFFIRMATIVE ? (this.mainInputEl?.value ?? '') : null;
+      if (typeof result === 'number' && result >= POPUP_RESULT.AFFIRMATIVE) {
+        this.value = this.mainInputEl?.value ?? '';
+      } else if (result === POPUP_RESULT.NEGATIVE) {
+        this.value = false;
+      } else {
+        this.value = null;
+      }
     } else {
       this.value = result;
     }
@@ -417,6 +460,8 @@ export class Popup {
       try {
         const allow = await this.options.onClosing(this);
         if (allow === false) {
+          this.result = undefined;
+          this.value = undefined;
           this.closing = false;
           return;
         }
@@ -426,6 +471,11 @@ export class Popup {
     }
     this.closed = true;
     this.closing = false;
+    activePopups.delete(this);
+    if (this.focusTimer !== null) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = null;
+    }
     if (this.keydownHandler) {
       document.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
@@ -463,7 +513,7 @@ export class Popup {
   }
 
   completeNegative(): Promise<void> {
-    return this.complete(POPUP_RESULT.NEGATIVE, this.type === POPUP_TYPE.INPUT ? null : POPUP_RESULT.NEGATIVE);
+    return this.complete(POPUP_RESULT.NEGATIVE);
   }
 
   completeCancelled(): Promise<void> {
@@ -535,6 +585,7 @@ export class Popup {
       if (this.dlg && !this.dlg.isConnected) {
         document.body.appendChild(this.dlg);
       }
+      activePopups.add(this);
       if (typeof this.options.onOpen === 'function') {
         try {
           void Promise.resolve(this.options.onOpen(this)).catch(() => {});
@@ -542,9 +593,32 @@ export class Popup {
           // ignore callback errors
         }
       }
-      if (this.mainInputEl) {
-        setTimeout(() => this.mainInputEl?.focus(), 0);
+      if (this.focusTimer !== null) {
+        clearTimeout(this.focusTimer);
+        this.focusTimer = null;
       }
+      this.focusTimer = setTimeout(() => {
+        this.focusTimer = null;
+        if (this.closed || !this.dlg?.isConnected) return;
+        if (this.mainInputEl) {
+          this.mainInputEl.focus();
+          return;
+        }
+        const okBtn = this.dlg.querySelector<HTMLElement>('.popup-button-ok');
+        if (okBtn && typeof okBtn.focus === 'function') {
+          okBtn.focus();
+          return;
+        }
+        const firstFocusable = this.dlg.querySelector<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (firstFocusable && typeof firstFocusable.focus === 'function') {
+          firstFocusable.focus();
+          return;
+        }
+        const dialogBox = this.dlg.querySelector<HTMLElement>('.st-compat-popup');
+        dialogBox?.focus();
+      }, 0);
     });
     this.openPromise = promise;
     return promise;

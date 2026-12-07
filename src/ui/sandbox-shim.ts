@@ -2895,6 +2895,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     PRESET_CACHE.delete(key);
     if (ACTIVE_PRESET_NAME === key) {
       ACTIVE_PRESET_NAME = '';
+      LAST_CONFIRMED_PRESET_NAME = '';
       PRESET_CACHE.delete('in_use');
     }
     try { await eventEmit(eventTypes.PRESET_DELETED, { apiId: 'openai', name: key }); } catch {}
@@ -2915,6 +2916,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       PRESET_CACHE.delete(oldKey);
     }
     if (ACTIVE_PRESET_NAME === oldKey) ACTIVE_PRESET_NAME = nextKey;
+    if (LAST_CONFIRMED_PRESET_NAME === oldKey) LAST_CONFIRMED_PRESET_NAME = nextKey;
     try { await eventEmit(eventTypes.PRESET_RENAMED, { apiId: 'openai', oldName: oldKey, newName: nextKey }); } catch {}
     return true;
   }
@@ -3224,7 +3226,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       },
       findPreset: (name) => {
         const idx = listRealPresets().indexOf(String(name ?? ''));
-        return idx >= 0 ? idx : undefined;
+        return idx >= 0 ? String(idx) : undefined;
       },
       getPresetList: () => {
         const names = listRealPresets();
@@ -3248,9 +3250,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       deletePreset: async (name) => deletePreset(name),
       renamePreset: async (oldName, newName) => renamePreset(oldName, newName),
       selectPreset: (nameOrIdx) => {
+        const names = listRealPresets();
         if (typeof nameOrIdx === 'number') {
-          const resolved = listRealPresets()[nameOrIdx];
+          const resolved = names[nameOrIdx];
           return resolved ? loadPreset(resolved) : false;
+        }
+        if (typeof nameOrIdx === 'string') {
+          const trimmed = nameOrIdx.trim();
+          if (names.includes(trimmed)) return loadPreset(trimmed);
+          if (/^\\d+$/.test(trimmed)) {
+            const resolved = names[Number(trimmed)];
+            return resolved ? loadPreset(resolved) : false;
+          }
         }
         return loadPreset(nameOrIdx);
       },
@@ -3695,6 +3706,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     },
   };
 
+  const IS_HELPER_RUNTIME = ${opts.helperRuntime ? 'true' : 'false'};
+  const ALLOW_HOST_DOM_MOUNT = ${opts.helperRuntime && opts.allowHostDomMount !== false ? 'true' : 'false'};
+  const ALLOW_SHARED_GLOBAL_HOST_WRITE = ${opts.allowHostDomMount !== false ? 'true' : 'false'};
   function getSharedGlobalHost(){
     try {
       if (HOST_PARENT && HOST_PARENT !== window && HOST_PARENT.document) return HOST_PARENT;
@@ -3711,8 +3725,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       get: () => sharedGlobalHost.DSHLocalPacks || baseGallery
     });
   }
-  const sharedGlobals = sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ || (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ = new Map());
-  const sharedPendingGlobals = sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ || (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ = new Map());
+  const sharedGlobals = ALLOW_SHARED_GLOBAL_HOST_WRITE
+    ? (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ || (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ = new Map()))
+    : new Map();
+  const sharedPendingGlobals = ALLOW_SHARED_GLOBAL_HOST_WRITE
+    ? (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ || (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ = new Map()))
+    : new Map();
   const ownPublishedGlobals = new Set();
 
   function waitGlobalInitialized(name){
@@ -3722,7 +3740,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       try { window[name] = val; } catch {}
       return Promise.resolve(val);
     }
-    if (sharedGlobalHost !== window && name in sharedGlobalHost) {
+    if (ALLOW_SHARED_GLOBAL_HOST_WRITE && sharedGlobalHost !== window && name in sharedGlobalHost) {
       const val = sharedGlobalHost[name];
       try { window[name] = val; } catch {}
       return Promise.resolve(val);
@@ -3741,7 +3759,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function initializeGlobal(name, value){
     window[name] = value;
     sharedGlobals.set(name, value);
-    if (sharedGlobalHost !== window) {
+    if (ALLOW_SHARED_GLOBAL_HOST_WRITE && sharedGlobalHost !== window) {
       try {
         sharedGlobalHost[name] = value;
         ownPublishedGlobals.add(name);
@@ -3757,7 +3775,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     for (const name of ownPublishedGlobals) {
       try {
         if (sharedGlobals.get(name) === window[name]) sharedGlobals.delete(name);
-        if (sharedGlobalHost[name] === window[name]) delete sharedGlobalHost[name];
+        if (ALLOW_SHARED_GLOBAL_HOST_WRITE && sharedGlobalHost !== window && sharedGlobalHost[name] === window[name]) {
+          delete sharedGlobalHost[name];
+        }
       } catch {}
     }
     ownPublishedGlobals.clear();
@@ -4061,8 +4081,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   // Helper-runtime parent jQuery + cleanup_protector (matches JS-Slash-Runner parent_jquery.js & cleanup_protector.js)
   let jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
-  const IS_HELPER_RUNTIME = ${opts.helperRuntime ? 'true' : 'false'};
-  const ALLOW_HOST_DOM_MOUNT = ${opts.helperRuntime && opts.allowHostDomMount !== false ? 'true' : 'false'};
   if (ALLOW_HOST_DOM_MOUNT && HOST_PARENT && HOST_PARENT !== window) {
     try {
       const parentJQuery = typeof HOST_PARENT.$ === 'function' ? HOST_PARENT.$ : (typeof HOST_PARENT.jQuery === 'function' ? HOST_PARENT.jQuery : null);
@@ -4153,11 +4171,30 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           }
           return out;
         };
+        let parentDocumentProxy = null;
+        let parentProxy = null;
+        const unwrapParentTarget = (target) => {
+          if (target === parentProxy) return HOST_PARENT;
+          if (target === parentDocumentProxy) return parentDoc;
+          if (Array.isArray(target)) {
+            let changed = false;
+            const mapped = target.map((item) => {
+              if (item === parentProxy) { changed = true; return HOST_PARENT; }
+              if (item === parentDocumentProxy) { changed = true; return parentDoc; }
+              return item;
+            });
+            return changed ? mapped : target;
+          }
+          return target;
+        };
         const customJQuery = function(selector, context){
           // Never mutate prototype of jQuery's shared rootjQuery singleton returned by $(readyFn)
           if (typeof selector === 'function') {
             return parentJQuery(selector);
           }
+          selector = unwrapParentTarget(selector);
+          if (context === parentProxy) context = HOST_PARENT;
+          else if (context === parentDocumentProxy) context = parentDoc;
           if (isHtmlString(selector)) {
             if (typeof parentJQuery.parseHTML === 'function' && (context === undefined || context === parentDoc || context === document)) {
               const parsed = parentJQuery.parseHTML(selector, parentDoc, false) || [];
@@ -4272,7 +4309,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           }
           writeOwners.set(prop, WID);
         };
-        const parentDocumentProxy = new Proxy(parentDoc, {
+        parentDocumentProxy = new Proxy(parentDoc, {
           get(target, prop){
             if (prop === 'addEventListener') return parentDocAddEL;
             if (prop === 'removeEventListener') return parentDocRemoveEL;
@@ -4298,8 +4335,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             }
             return val;
           },
+          set(target, prop, value){
+            return Reflect.set(target, prop, value);
+          },
+          has(target, prop){
+            return Reflect.has(target, prop);
+          },
+          defineProperty(target, prop, descriptor){
+            return Reflect.defineProperty(target, prop, descriptor);
+          },
+          deleteProperty(target, prop){
+            return Reflect.deleteProperty(target, prop);
+          },
         });
-        const parentProxy = new Proxy(HOST_PARENT, {
+        parentProxy = new Proxy(HOST_PARENT, {
           get(target, prop){
             if (prop === 'parent' || prop === 'window' || prop === 'self' || prop === 'top' || prop === 'globalThis') {
               return parentProxy;

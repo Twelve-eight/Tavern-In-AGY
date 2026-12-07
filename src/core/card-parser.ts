@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CharacterCard, Lorebook, RegexScript, TavernHelperScript } from './types.js';
 import { parseLorebookJson } from './lorebook-engine.js';
 import { normalizeScriptButtons } from './helper-scripts.js';
+import { parseRegexPlacement } from './tavern-helper-compat.js';
 
 export function extractOriginsFromText(text: string, out: Set<string>): void {
   const matches = text.match(/https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?/g);
@@ -223,10 +224,11 @@ export function parseCharacterCardJson(
         findRegex: String(rx.findRegex ?? ''),
         replaceString,
         disabled: Boolean(rx.disabled),
-        placement: Array.isArray(rx.placement) ? rx.placement.map(Number) : [],
+        placement: parseRegexPlacement(rx.placement),
         trimStrings: Array.isArray(rx.trimStrings) ? rx.trimStrings.map(String) : undefined,
         markdownOnly: Boolean(rx.markdownOnly),
         promptOnly: Boolean(rx.promptOnly),
+        runOnEdit: rx.runOnEdit !== undefined ? Boolean(rx.runOnEdit) : undefined,
         minDepth: typeof rx.minDepth === 'number' ? rx.minDepth : null,
         maxDepth: typeof rx.maxDepth === 'number' ? rx.maxDepth : null,
         substituteRegex: typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0,
